@@ -1,0 +1,132 @@
+# EXPERIMENTAL: 90,000-step six-dataset curriculum with BACKBONE CROSS-ATTENTION semantic
+# conditioning (SEMANTIC_CONDITIONING.md). Local extension, not Kyutai's released recipe.
+#
+# Keeps the SentencePiece LUT untouched at Layer 0 and inserts 4 split-head, Flamingo-gated
+# cross-attention blocks into the 24-layer backbone at layers [2, 5, 13, 17] (text_tokens
+# only; 2D continuous SP-interval RoPE + containment overlap bias + per-depth layer mixes).
+#
+# Starts from released English 24-layer weights with fresh Hebrew embeddings and zero-gated
+# cross-attention blocks (bit-exact base model at step 0).
+#
+# Run (on technion-compute-113, see trail note on NVLink P2P):
+#   NCCL_P2P_LEVEL=NVL uv run torchrun --standalone --nproc-per-node 8 -m training.train \
+#       training/configs/finetune_hebrew_semantic_cross_attn_90k.yaml
+model_config: pocket_tts/config/english_2026-04_24l.yaml
+model_overrides:
+  flow_lm.lookup_table.tokenizer_path: artifacts/tokenizer-he-en-niqqud/selected/tokenizer.model
+start_from_pretrained: true
+reset_text_embedding: true
+
+semantic_mode: cross_attn
+cross_attn_layers: [2, 5, 13, 17]
+# Tower order is part of the checkpoint identity (8 heads DictaBERT, 8 heads RenikudPlus).
+semantic_conditioners:
+  - encoder: dictabert
+    model_name: dicta-il/dictabert-large
+    revision: a972ffb612c03bcfb128f10f5ef4462f7adb9844
+    hidden_size: 1024
+    first_layer: 16
+    last_layer: 21
+    max_tokens: 512
+  - encoder: renikud_plus
+    model_name: notmax123/RenikudPlus
+    revision: 679c56ca449d41873fb8ff7711ddf7563d28198f
+    filename: model.onnx
+    hidden_size: 1024
+    first_layer: 19
+    last_layer: 24
+    max_tokens: 2048
+    onnx_threads: 1
+    onnx_provider: cuda
+semantic_lr_scale: 3.0
+
+data:
+  datasets:
+    committee:
+      train_jsonl: /mlspeech/hebrew/pockettts-data/committee/train_aligned.jsonl
+      valid_jsonl: /mlspeech/hebrew/pockettts-data/committee/valid_aligned.jsonl
+      valid_weight: 0.45
+    plenum:
+      train_jsonl: /mlspeech/hebrew/pockettts-data/plenum/train_aligned.jsonl
+      valid_jsonl: /mlspeech/hebrew/pockettts-data/plenum/valid_aligned.jsonl
+      valid_weight: 0.25
+    recital:
+      train_jsonl: /mlspeech/hebrew/pockettts-data/recital/train_aligned.jsonl
+      valid_jsonl: /mlspeech/hebrew/pockettts-data/recital/valid_aligned.jsonl
+      valid_weight: 0.08
+    crowd:
+      train_jsonl: /mlspeech/hebrew/pockettts-data/crowd_transcribe_v5/train_aligned.jsonl
+      valid_jsonl: /mlspeech/hebrew/pockettts-data/crowd_transcribe_v5/valid_aligned.jsonl
+      valid_weight: 0.10
+    hifitts2:
+      train_jsonl: /mlspeech/hebrew/pockettts-data/hifitts2/train.jsonl
+      valid_jsonl: /mlspeech/hebrew/pockettts-data/hifitts2/valid.jsonl
+      valid_weight: 0.07
+    libritts_r:
+      train_jsonl: /mlspeech/hebrew/pockettts-data/libritts_r/train.jsonl
+      valid_jsonl: /mlspeech/hebrew/pockettts-data/libritts_r/valid.jsonl
+      valid_weight: 0.05
+  curriculum:
+    - steps: 5000
+      mix: {committee: 0.30, plenum: 0.30, recital: 0.10, crowd: 0.10, hifitts2: 0.15, libritts_r: 0.05}
+    - steps: 20000
+      mix: {committee: 0.55, plenum: 0.35, recital: 0.0, crowd: 0.05, hifitts2: 0.04, libritts_r: 0.01}
+    - steps: 5000
+      mix: {committee: 0.45, plenum: 0.30, recital: 0.10, crowd: 0.05, hifitts2: 0.05, libritts_r: 0.05}
+    - steps: 5000
+      mix: {committee: 0.30, plenum: 0.20, recital: 0.10, crowd: 0.10, hifitts2: 0.15, libritts_r: 0.15}
+    - steps: 10000
+      mix: {committee: 0.60, plenum: 0.35, recital: 0.0, crowd: 0.02, hifitts2: 0.02, libritts_r: 0.01}
+    - steps: 5000
+      mix: {committee: 0.40, plenum: 0.35, recital: 0.10, crowd: 0.05, hifitts2: 0.05, libritts_r: 0.05}
+    - steps: 40000
+      mix: {committee: 0.53, plenum: 0.40, recital: 0.05, crowd: 0.07, hifitts2: 0.03, libritts_r: 0.01}
+  curriculum_checkpoint_at_phase_end: true
+  max_duration_sec: 30.0
+  max_voice_prompt_sec: 5.0
+  alt_words_sample_prob: 1
+  alt_word_swap_prob: 0.7
+  nikud_word_prob: 0.3
+
+flow:
+  type: lsd
+  kwargs: {}
+
+flow_batch_multiplier: 4
+eos_loss_weight: 0.1
+text_dropout: 0.2
+voice_dropout: 0.2
+
+optim:
+  lr: 2e-4
+  schedule: cosine
+  warmup_steps: 1000
+  lr_min_ratio: 0.1
+
+compile: false
+
+run_dir: runs/finetune_hebrew_semantic_cross_attn_90k
+batch_size: 8
+grad_accum_steps: 1
+max_steps: 90000
+stats_ema_steps: 1000
+ema_decay: 0.999
+log_freq: 50
+valid_freq: 2500
+ckpt_freq: 2500
+num_ckpt_keep: 50
+sample_freq: 2500
+sample_cfg_coef: 2.0
+
+sample_sentences:
+  - "אדוני היושב ראש, אני מבקש להעלות את 200 הנושאים לסדר היום."
+  - "חברי הכנסת הנכבדים, מדובר בהחלטה משמעותית עבור אזרחי המדינה."
+  - "הוא עבד ב-Microsoft לפני שהצטרף לצוות הפיתוח."
+  - "אֲנִי רוֹצָה לָלֶכֶת הַבַּיְתָה, תּוֹדָה רַבָּה."
+  - "תודה רבה, אני מסיים כאן את דבריי."
+  - "למה בעצם אנחנו צריכים ללמוד היסטוריה אם בסוף אנחנו חוזרים על אותן טעויות שוב ושוב?"
+  - "הילדה רצה הביתה כי התחיל לרדת גשם."
+  - "הוא רצה ללכת הביתה אבל נשאר עד הסוף."
+  - "הספר מונח על השולחן בספרייה."
+  - "הספר של השכונה פתח מספרה חדשה."
+  - "The quick brown fox jumps over the lazy dog."

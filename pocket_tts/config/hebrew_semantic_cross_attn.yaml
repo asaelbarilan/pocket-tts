@@ -1,0 +1,91 @@
+# Hebrew with BACKBONE CROSS-ATTENTION semantic conditioning (SEMANTIC_CONDITIONING.md):
+# keeps Pocket-TTS's SentencePiece lookup table untouched at Layer 0 and inserts four
+# split-head, Flamingo-gated cross-attention blocks into the 24-layer FlowLM backbone
+# (two in the lower stack after layers 2 and 5; two in the mid-high stack after layers 13
+# and 17). Only `text_tokens` cross-attend (Option A), so autoregressive audio generation
+# adds zero per-frame compute.
+#
+# Both frozen encoders run once per chunk over their configured bands:
+#   - DictaBERT-large layers 16-21 (8 heads per cross-attention block)
+#   - RenikudPlus fp32 layers 19-24 (8 heads per cross-attention block; speaker FiLM is above 24)
+#
+# Experimental, not a Kyutai release. Inference needs `pip install 'pocket-tts[semantic,semantic-renikud]'`.
+
+weights_path: hf://kyutai/pocket-tts/languages/english_2026-04_24l/model.safetensors@492522650173a0653b7575cdc25ae09810e5d741
+weights_path_without_voice_cloning: hf://kyutai/pocket-tts-without-voice-cloning/languages/english_2026-04_24l/model.safetensors@e81d79e8194ad4c7ce879c87a4258ef20cbf2487
+default_temperature: 0.3
+fold_text: true
+
+flow_lm:
+  insert_bos_before_voice: true
+  dtype: float32
+  flow:
+    depth: 6
+    dim: 512
+  transformer:
+    d_model: 1024
+    hidden_scale: 4
+    max_period: 10000
+    num_heads: 16
+    num_layers: 24
+  lookup_table:
+    dim: 1024
+    n_bins: 8000
+    tokenizer: sentencepiece
+    tokenizer_path: tokenizers/hebrew.model
+  semantic_mode: cross_attn
+  cross_attn_layers: [2, 5, 13, 17]
+  semantic_conditioners:  # order matches head groups (0..7 DictaBERT, 8..15 RenikudPlus)
+    - encoder: dictabert
+      model_name: dicta-il/dictabert-large
+      revision: a972ffb612c03bcfb128f10f5ef4462f7adb9844
+      hidden_size: 1024
+      first_layer: 16
+      last_layer: 21
+      max_tokens: 512
+    - encoder: renikud_plus
+      model_name: notmax123/RenikudPlus
+      revision: 679c56ca449d41873fb8ff7711ddf7563d28198f
+      filename: model.onnx
+      hidden_size: 1024
+      first_layer: 19
+      last_layer: 24
+      max_tokens: 2048
+      onnx_threads: 1
+      onnx_provider: cuda
+
+mimi:
+  dtype: float32
+  sample_rate: 24000
+  inner_dim: 32
+  outer_dim: 512
+  channels: 1
+  frame_rate: 12.5
+  seanet:
+    dimension: 512
+    channels: 1
+    n_filters: 64
+    n_residual_layers: 1
+    ratios:
+    - 6
+    - 5
+    - 4
+    kernel_size: 7
+    residual_kernel_size: 3
+    last_kernel_size: 3
+    dilation_base: 2
+    pad_mode: constant
+    compress: 2
+  transformer:
+    d_model: 512
+    num_heads: 8
+    num_layers: 2
+    layer_scale: 0.01
+    context: 250
+    dim_feedforward: 2048
+    input_dimension: 512
+    output_dimensions:
+    - 512
+  quantizer:
+    dimension: 32
+    output_dimension: 512

@@ -17,6 +17,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from pocket_tts.conditioners.base import TokenizedText
+from pocket_tts.conditioners.semantic import is_cross_attn_conditioner
 from pocket_tts.modules.stateful_module import increment_steps, init_states
 
 from ..args import TrainArgs
@@ -64,7 +65,7 @@ class TrainableTTS(nn.Module):
         normalized_latents = (latents - fl.emb_mean) / fl.emb_std
 
         def backbone_z(module, cfg_dropout: bool, force_null: bool = False) -> torch.Tensor:
-            x, prefix_lengths = build_sequences_with_conditions(
+            x, prefix_lengths, semantic_context = build_sequences_with_conditions(
                 self.args,
                 normalized_latents,
                 text_tokens,
@@ -75,7 +76,17 @@ class TrainableTTS(nn.Module):
                 force_null=force_null,
                 texts=texts,
             )
-            out = module.out_norm(module.transformer(x, model_state=None))
+            if semantic_context is not None and is_cross_attn_conditioner(module.semantic_fusion):
+                out = module.out_norm(
+                    module.transformer(
+                        x,
+                        model_state=None,
+                        semantic_context=semantic_context,
+                        semantic_hooks=module.semantic_fusion.cross_attn_hooks(),
+                    )
+                )
+            else:
+                out = module.out_norm(module.transformer(x, model_state=None))
             idx = prefix_lengths[:, None] + torch.arange(T, device=out.device)[None, :]
             return out.gather(1, idx[:, :, None].expand(-1, -1, out.shape[-1]))
 
@@ -153,12 +164,13 @@ class TrainableTTS(nn.Module):
         B = len(text_tokens)
 
         fusion = fl.semantic_fusion
+        cross_attn = is_cross_attn_conditioner(fusion)
         if fusion is not None and (texts is None or len(texts) != B):
             raise ValueError("semantic conditioning needs texts=, one string per row")
         rows = []
         for b, (tokens, voice) in enumerate(zip(text_tokens, voice_latents, strict=True)):
             t_emb = fl.conditioner(TokenizedText(tokens[None].to(device)))[0]
-            if fusion is not None:
+            if fusion is not None and not cross_attn:
                 t_emb = fusion(texts[b], tokens, t_emb, fl.conditioner.tokenizer.sp)
             v_emb = F.linear(
                 voice[None].to(device, fl.speaker_proj_weight.dtype), fl.speaker_proj_weight
@@ -170,6 +182,19 @@ class TrainableTTS(nn.Module):
         for b, r in enumerate(rows):
             cond[b, width - r.shape[0] :] = r  # right-align
         pad_cond = torch.tensor([width - w for w in widths], device=device, dtype=torch.long)
+
+        gen_semantic_context = None
+        if cross_attn:
+            t_lens = torch.tensor([t.shape[0] for t in text_tokens], dtype=torch.long)
+            gen_semantic_context = fusion.prepare_context(
+                texts=texts,
+                tokens=text_tokens,
+                text_starts=width - t_lens,
+                text_lens=t_lens,
+                sp=fl.conditioner.tokenizer.sp,
+                device=device,
+                is_full_sequence=False,
+            )
 
         prefixes = [cond]
         pads = [pad_cond]
@@ -189,7 +214,17 @@ class TrainableTTS(nn.Module):
                 inp = fl.input_linear(x_lat)
                 if st["first"]:
                     inp = torch.cat([prefixes[i], inp], dim=1)
-                out = fl.out_norm(fl.transformer(inp, st["state"]))
+                if st["first"] and i == 0 and gen_semantic_context is not None:
+                    out = fl.out_norm(
+                        fl.transformer(
+                            inp,
+                            st["state"],
+                            semantic_context=gen_semantic_context,
+                            semantic_hooks=fusion.cross_attn_hooks(),
+                        )
+                    )
+                else:
+                    out = fl.out_norm(fl.transformer(inp, st["state"]))
                 increment_steps(fl, st["state"], increment=inp.shape[1])
                 st["first"] = False
                 zs.append(out[:, -1].float())

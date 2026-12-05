@@ -10,7 +10,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from pocket_tts.conditioners.base import TokenizedText
-from pocket_tts.conditioners.semantic import fuse_rows
+from pocket_tts.conditioners.semantic import fuse_rows, is_cross_attn_conditioner
 
 from ..args import TrainArgs
 
@@ -25,7 +25,7 @@ def build_sequences_with_conditions(
     fl: nn.Module = None,
     force_null: bool = False,
     texts: list[str] | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, object | None]:
     """Assemble per-sample [beginning_of_prefix, voice_conditioning,
     text_conditioning, beginning_of_sequence, target_audio] rows,
     right-padded to equal length.
@@ -77,12 +77,24 @@ def build_sequences_with_conditions(
     for b, t in enumerate(text_tokens):
         text_pad_cpu[b, : t.shape[0]] = t
     text_emb = fl.conditioner(TokenizedText(text_pad_cpu.to(device)))
-    if getattr(fl, "semantic_fusion", None) is not None:
-        text_emb = fuse_rows(
-            fl.semantic_fusion, texts, text_tokens, text_emb, fl.conditioner.tokenizer.sp
-        )
-    text_emb = text_emb.to(dtype)
     t_len_cpu = text_lens_cpu * keep_text_cpu
+    fusion = getattr(fl, "semantic_fusion", None)
+    semantic_context = None
+    if fusion is not None:
+        if is_cross_attn_conditioner(fusion):
+            if not force_null:
+                semantic_context = fusion.prepare_context(
+                    texts=texts,
+                    tokens=text_tokens,
+                    text_starts=1 + v_len_cpu,
+                    text_lens=t_len_cpu,
+                    sp=fl.conditioner.tokenizer.sp,
+                    device=device,
+                    is_full_sequence=False,
+                )
+        else:
+            text_emb = fuse_rows(fusion, texts, text_tokens, text_emb, fl.conditioner.tokenizer.sp)
+    text_emb = text_emb.to(dtype)
 
     prefix_lengths_cpu = 1 + v_len_cpu + t_len_cpu
     max_len = int((prefix_lengths_cpu + T_audio).max())
@@ -112,4 +124,4 @@ def build_sequences_with_conditions(
     x[rows[:, None].expand(-1, T_audio).reshape(-1), apos.reshape(-1)] = audio_emb.reshape(
         -1, audio_emb.shape[-1]
     )
-    return x, prefix_lengths
+    return x, prefix_lengths, semantic_context

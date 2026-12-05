@@ -173,6 +173,51 @@ x_i   = es_i + g^1_i * W1 p^1_i + g^2_i * W2 p^2_i                       # W1, W
   reports `semantic_encoder: {"encoders": [...]}`. `SEMANTIC_ENCODER_SHA256` takes one hash per
   encoder, comma-separated, in config order (an empty entry finds that one by identity).
 
+## Backbone cross-attention mode (`semantic_mode: cross_attn`)
+
+Setting `flow_lm.semantic_mode: cross_attn` (or top-level `semantic_mode: cross_attn` in a
+training YAML) replaces Layer-0 embedding fusion with split-head gated cross-attention blocks
+inserted inside the FlowLM backbone (`pocket_tts/conditioners/semantic_cross_attn.py`). The
+default remains `semantic_mode: fusion`, so every existing config and checkpoint is unchanged.
+
+```yaml
+flow_lm:
+  semantic_mode: cross_attn
+  cross_attn_layers: [2, 5, 13, 17]   # 0-based backbone layers; 2 lower + 2 mid-high on 24L
+  semantic_conditioners:
+    - encoder: dictabert              # default band in cross_attn mode: 16..21
+    - encoder: renikud_plus           # default band in cross_attn mode: 19..24
+```
+
+- **Untouched LUT + Option A scope.** `conditioner.embed` enters Layer 0 unmodified. Only the
+  `text_tokens` positions cross-attend at the configured hook layers. In streaming generation,
+  cross-attention runs once during the text-prompt pass and is bypassed completely during
+  autoregressive audio steps (+0 ms/frame); audio frames read the enriched text tokens through
+  FlowLM's standard self-attention KV cache.
+- **Parallel towers, per-depth mixes, split heads.** Each frozen encoder runs once per sentence
+  over its tapped layer band (defaults: DictaBERT 16–21, RenikudPlus 19–24). Each cross-attention
+  block learns its own softmax weights over those layers and partitions the backbone's heads
+  evenly across towers (8 heads DictaBERT, 8 heads RenikudPlus on a 16-head backbone) so ~133
+  character keys never compete with ~30 WordPiece keys in one softmax.
+- **2D Continuous SP-Interval RoPE + Containment Overlap Bias.** SentencePiece token `t` spans
+  `[t, t+1]` on a continuous clock `τ`; each encoder token maps from its character span to
+  `[τ_start, τ_end]` (extending over trailing combining marks). Each head rotates its first half
+  by `τ_start` and its second half by `τ_end` (wavelengths `0.25..512` SP tokens) and adds a
+  learned per-head containment overlap bias (`β_h * O_{t,j}`, initialized at `+2.0` on half the
+  heads and `0.0` on the other half), plus a content-gated, position-invariant attention sink.
+- **Flamingo gating.** Each `(block, tower)` output is scaled by `tanh(gate)` (initialized at 0)
+  before a standard-initialized `out_proj`, preserving exact base-model behavior at step 0 while
+  giving `gate` non-zero gradient immediately on step 0.
+- **Tensors, checkpoints & metrics.** All trainable tensors still live under
+  `flow_lm.semantic_fusion.*` (optimizer group `semantic_lr_scale`, EMA, and encoder-store
+  deployment work unchanged). Checkpoint records include `"mode": "cross_attn"` and
+  `"cross_attn_layers"`, so loading across `fusion` vs `cross_attn` or mismatched hook layers
+  raises `ValueError`. Training logs aggregate `semantic_gate`, `semantic_cover`,
+  `semantic_contrib_<name>`, and per-depth `semantic_xattn_gate_l<layer>_<name>` /
+  `semantic_xattn_contrib_l<layer>_<name>`.
+- **Example configs.** [`pocket_tts/config/hebrew_semantic_cross_attn.yaml`](pocket_tts/config/hebrew_semantic_cross_attn.yaml)
+  and [`training/configs/finetune_hebrew_semantic_cross_attn_90k.yaml`](training/configs/finetune_hebrew_semantic_cross_attn_90k.yaml).
+
 ## RenikudPlus
 
 ### The encoder

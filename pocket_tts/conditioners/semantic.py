@@ -389,6 +389,8 @@ class _EncoderSlot:
 
 
 class SemanticFusion(_EncoderSlot, nn.Module):
+    mode = "fusion"
+
     def __init__(self, config: SemanticConditionerConfig, d_model: int):
         super().__init__()
         self.config = config
@@ -521,6 +523,8 @@ class CombinedSemanticFusion(_EncoderSlot, nn.Module):
     `gate` / `gate_hidden` come from the first config (the config validator requires all
     entries to agree). With `gate: vector` each encoder gets one gate per model channel.
     """
+
+    mode = "fusion"
 
     def __init__(self, configs: Sequence[SemanticConditionerConfig], d_model: int):
         super().__init__()
@@ -735,13 +739,36 @@ def _pop_stats(fusion) -> dict[str, torch.Tensor]:
 FUSION_TYPES = (SemanticFusion, CombinedSemanticFusion)
 
 
+def is_cross_attn_conditioner(fusion: object | None) -> bool:
+    """True when `fusion` is the backbone cross-attention semantic conditioner."""
+    return fusion is not None and getattr(fusion, "mode", "fusion") == "cross_attn"
+
+
 def build_semantic_fusion(
-    configs: Sequence[SemanticConditionerConfig], d_model: int
-) -> SemanticFusion | CombinedSemanticFusion | None:
-    """No fusion without encoders, SemanticFusion for one (the legacy tensors), the combined
-    fusion for several."""
+    configs: Sequence[SemanticConditionerConfig],
+    d_model: int,
+    *,
+    mode: str = "fusion",
+    num_heads: int | None = None,
+    cross_attn_layers: Sequence[int] | None = None,
+):
+    """No conditioner without encoders; Layer-0 fusion (`SemanticFusion` /
+    `CombinedSemanticFusion`) when mode=='fusion'; `SemanticCrossAttentionConditioner` when
+    mode=='cross_attn'."""
     if not configs:
         return None
+    if mode == "cross_attn":
+        from pocket_tts.conditioners.semantic_cross_attn import SemanticCrossAttentionConditioner
+
+        if num_heads is None or not cross_attn_layers:
+            raise ValueError(
+                "semantic_mode='cross_attn' requires num_heads and non-empty cross_attn_layers"
+            )
+        return SemanticCrossAttentionConditioner(
+            configs, d_model=d_model, num_heads=num_heads, cross_attn_layers=cross_attn_layers
+        )
+    if mode != "fusion":
+        raise ValueError(f"unknown semantic_mode: {mode!r}")
     if len(configs) == 1:
         return SemanticFusion(configs[0], d_model)
     return CombinedSemanticFusion(configs, d_model)
@@ -787,7 +814,7 @@ _NOT_CHECKED = object()
 def encoder_record(module: nn.Module) -> dict | None:
     """The encoder identity to record next to `module`'s fusion tensors, None without a fusion."""
     for sub in module.modules():
-        if isinstance(sub, FUSION_TYPES):
+        if isinstance(sub, _EncoderSlot):
             return sub.identity()
     return None
 
@@ -825,26 +852,36 @@ def _describe_record(record: dict | None) -> str:
         else m["encoder"]
         for m in members
     ]
-    return "combined: " + " + ".join(parts) if combined else parts[0]
+    base = "combined: " + " + ".join(parts) if combined else parts[0]
+    mode = record.get("mode")
+    if mode and mode != "fusion":
+        layers = record.get("cross_attn_layers")
+        suffix = f"{mode}, layers={layers}" if layers is not None else mode
+        return f"{base} [{suffix}]"
+    return base
 
 
 def check_encoder_record(expected: dict, recorded: dict | None, source: str = "checkpoint") -> None:
-    """Raise if fusion tensors trained with another encoder would be loaded into a model
-    configured with `expected` (`SemanticFusion.identity()`).
+    """Raise if fusion tensors trained with another encoder (or semantic mode / hook placement)
+    would be loaded into a model configured with `expected` (`SemanticFusion.identity()`).
 
-    A checkpoint with no record predates the choice of encoder and is DictaBERT's: only the
-    encoder family can be compared then. Otherwise the encoder, model, revision and file must
-    all match. A combined fusion's tensors belong to both encoders in their configured order:
-    they load only into a combined model with the same encoders in the same order (a single
-    encoder's tensors do not fit it, nor the reverse). A different layer band only warns: the
-    mix weights then index other layers, but the tensors still fit.
+    A checkpoint with no record predates the choice of encoder and is DictaBERT's (fusion mode):
+    only the encoder family can be compared then. Otherwise the semantic mode, hook layers (for
+    cross_attn), encoder, model, revision and file must all match. A combined fusion's tensors
+    belong to both encoders in their configured order: they load only into a combined model with
+    the same encoders in the same order (a single encoder's tensors do not fit it, nor the
+    reverse). A different layer band only warns: the mix weights then index other layers, but
+    the tensors still fit.
     """
     expected_combined, expected_members = _members(expected)
+    expected_mode = expected.get("mode", "fusion")
     legacy = recorded is None
     if legacy:
         recorded_combined, recorded_members = False, [{"encoder": "dictabert"}]
+        recorded_mode = "fusion"
     else:
         recorded_combined, recorded_members = _members(recorded)
+        recorded_mode = recorded.get("mode", "fusion")
 
     def mismatch(why: str) -> ValueError:
         return ValueError(
@@ -855,6 +892,17 @@ def check_encoder_record(expected: dict, recorded: dict | None, source: str = "c
             "a checkpoint without semantic tensors."
         )
 
+    if recorded_mode != expected_mode:
+        raise mismatch(
+            f"semantic mode differs (checkpoint is {recorded_mode!r}, model is {expected_mode!r})"
+        )
+    if expected_mode == "cross_attn":
+        rec_hooks = None if legacy else recorded.get("cross_attn_layers")
+        exp_hooks = expected.get("cross_attn_layers")
+        if rec_hooks != exp_hooks:
+            raise mismatch(
+                f"cross_attn_layers differ (checkpoint has {rec_hooks}, model has {exp_hooks})"
+            )
     if recorded_combined != expected_combined or len(recorded_members) != len(expected_members):
         raise mismatch(
             "a combined fusion and a single-encoder fusion (or fusions of different sizes) "

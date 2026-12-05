@@ -21,6 +21,7 @@ from typing_extensions import Self
 from pocket_tts.conditioners.base import TokenizedText
 from pocket_tts.conditioners.semantic import (
     encoder_metadata,
+    is_cross_attn_conditioner,
     load_state_dict_allowing_semantic,
     read_encoder_record,
 )
@@ -443,12 +444,32 @@ class TTSModel(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         text_embeddings = self.flow_lm.conditioner(TokenizedText(text_tokens))
         fusion = self.flow_lm.semantic_fusion
+        semantic_context = None
         if fusion is not None and text_tokens.shape[1] > 0:
             if text is None:
                 raise ValueError("semantic conditioning needs the text of the tokens")
-            text_embeddings = fusion(
-                text, text_tokens, text_embeddings, self.flow_lm.conditioner.tokenizer.sp
-            )
+            if is_cross_attn_conditioner(fusion):
+                num_text = text_tokens.shape[1]
+                is_full = (
+                    text_tokens.shape[0] == 1
+                    and audio_conditioning.shape[1] == 0
+                    and backbone_input_latents.shape[1] == 0
+                )
+                semantic_context = fusion.prepare_context(
+                    texts=[text],
+                    tokens=[text_tokens[0]],
+                    text_starts=torch.zeros(1, dtype=torch.long, device=text_embeddings.device),
+                    text_lens=torch.tensor(
+                        [num_text], dtype=torch.long, device=text_embeddings.device
+                    ),
+                    sp=self.flow_lm.conditioner.tokenizer.sp,
+                    device=text_embeddings.device,
+                    is_full_sequence=is_full,
+                )
+            else:
+                text_embeddings = fusion(
+                    text, text_tokens, text_embeddings, self.flow_lm.conditioner.tokenizer.sp
+                )
         text_embeddings = torch.cat([text_embeddings, audio_conditioning], dim=1)
 
         output_embeddings, is_eos = self.flow_lm._sample_next_latent(
@@ -459,6 +480,7 @@ class TTSModel(nn.Module):
             temp=self.temp,
             noise_clamp=self.noise_clamp,
             eos_threshold=self.eos_threshold,
+            semantic_context=semantic_context,
         )
         return output_embeddings[:, None, :], is_eos
 

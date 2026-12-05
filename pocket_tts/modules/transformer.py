@@ -99,14 +99,24 @@ class StreamingTransformer(nn.Module):
             max_period=float(config.max_period),
         )
 
-    def forward(self, x: torch.Tensor, model_state: dict | None):
+    def forward(
+        self,
+        x: torch.Tensor,
+        model_state: dict | None,
+        semantic_context: object | None = None,
+        semantic_hooks: dict[int, nn.Module] | None = None,
+    ):
         attn_mask = None
         if model_state is None:
             # Stateless (training) path: one shared mask for all layers, built
             # outside any compiled region.
             attn_mask = _cached_causal_mask(x.shape[1], self.layers[0].self_attn.context, x.device)
-        for layer in self.layers:
+        for idx, layer in enumerate(self.layers):
             x = layer(x, model_state, attn_mask=attn_mask)
+            if semantic_context is not None and semantic_hooks is not None:
+                hook = semantic_hooks.get(idx)
+                if hook is not None:
+                    x = hook(x, semantic_context)
         return x
 
 

@@ -53,6 +53,8 @@ def load_model_config(
     overrides: dict[str, tp.Any],
     semantic: dict[str, tp.Any] | None = None,
     semantic_many: list[dict[str, tp.Any]] | None = None,
+    semantic_mode: str | None = None,
+    cross_attn_layers: list[int] | None = None,
 ):
     """A pocket-tts model config with dotted-path fields replaced.
 
@@ -110,6 +112,10 @@ def load_model_config(
             )
             base = {}
         raw["flow_lm"]["semantic_conditioner"] = {**base, **semantic}
+    if semantic_mode is not None:
+        raw["flow_lm"]["semantic_mode"] = semantic_mode
+    if cross_attn_layers is not None:
+        raw["flow_lm"]["cross_attn_layers"] = list(cross_attn_layers)
     lookup_table = raw["flow_lm"]["lookup_table"]
     vocab_size = _local_tokenizer_vocab_size(str(lookup_table["tokenizer_path"]))
     if vocab_size is not None:
@@ -211,6 +217,8 @@ def build_models(args: TrainArgs) -> tuple[TrainableTTS, MimiModel, tp.Any]:
         args.model_overrides,
         args.semantic_conditioner,
         args.semantic_conditioners,
+        args.semantic_mode,
+        args.cross_attn_layers,
     )
     tts_model = TTSModel._from_pydantic_config(
         config, temp=0.7, sampler_decode_steps=1, noise_clamp=None, eos_threshold=0.0, origin=None
@@ -296,16 +304,21 @@ def build_models(args: TrainArgs) -> tuple[TrainableTTS, MimiModel, tp.Any]:
     if flow_lm.semantic_fusion is not None:
         # Fail before training starts; the encoder stays frozen and outside the module tree.
         flow_lm.semantic_fusion.load_encoder()
+        mode_desc = (
+            f"cross_attn (layers={config.flow_lm.cross_attn_layers})"
+            if config.flow_lm.semantic_mode == "cross_attn"
+            else "fusion"
+        )
         for encoder in config.flow_lm.semantic_encoders:
             logger.info(
-                "semantic conditioning on: %s %s@%s layers %d-%d, %s gate%s",
+                "semantic conditioning [%s]: %s %s@%s layers %d-%d%s",
+                mode_desc,
                 encoder.encoder,
                 encoder.model_name,
                 encoder.revision,
                 encoder.first_layer,
                 encoder.last_layer,
-                encoder.gate,
-                " (combined)" if config.flow_lm.semantic_conditioners else "",
+                f", {encoder.gate} gate" if config.flow_lm.semantic_mode == "fusion" else "",
             )
 
     model = TrainableTTS(flow_lm, flow, args)

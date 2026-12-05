@@ -85,7 +85,7 @@ def semantic_configs_of(config_path: Path) -> list[SemanticConditionerConfig]:
     the other sections are not touched."""
     raw = yaml.safe_load(Path(config_path).read_text(encoding="utf-8")) or {}
     flow_lm = raw.get("flow_lm") or {}
-    keys = ("semantic_conditioner", "semantic_conditioners")
+    keys = ("semantic_conditioner", "semantic_conditioners", "semantic_mode", "cross_attn_layers")
     return SemanticSections(
         **{k: flow_lm[k] for k in keys if flow_lm.get(k) is not None}
     ).semantic_encoders

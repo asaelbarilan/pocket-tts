@@ -185,6 +185,12 @@ class TrainArgs:
     # model config's semantic section instead of merging into it. A list of one is the same as
     # `semantic_conditioner`. Not together with `semantic_conditioner`.
     semantic_conditioners: list[dict[str, tp.Any]] | None = None
+    # "fusion" (default Layer-0 residual fusion) or "cross_attn" (untouched LUT + gated
+    # split-head cross-attention blocks in the backbone). None keeps the model config's value.
+    semantic_mode: str | None = None
+    # Only for semantic_mode: "cross_attn": 0-based backbone layer indices after which
+    # cross-attention runs (e.g. [2, 5, 13, 17] on 24L). None keeps model config / default.
+    cross_attn_layers: list[int] | None = None
     # Learning rate of the new fusion parameters relative to optim.lr. Modest on purpose:
     # Adam moves every element by about lr per step whatever its size, so a zero-initialized
     # layer needs no large boost to start learning.

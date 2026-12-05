@@ -397,6 +397,13 @@ def test_shipped_configs_have_no_semantic_section_except_its_own():
                 SemanticConditionerConfig(),
                 SemanticConditionerConfig(encoder="renikud_plus"),
             ]
+        elif path.name == "hebrew_semantic_cross_attn.yaml":
+            assert config.flow_lm.semantic_mode == "cross_attn"
+            assert config.flow_lm.cross_attn_layers == [2, 5, 13, 17]
+            assert config.flow_lm.semantic_encoders == [
+                SemanticConditionerConfig(first_layer=16, last_layer=21),
+                SemanticConditionerConfig(encoder="renikud_plus", first_layer=19, last_layer=24),
+            ]
         else:
             assert config.flow_lm.semantic_encoders == [], path.name
 
