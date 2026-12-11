@@ -568,9 +568,13 @@ def phase_nikud_target(
     mix: dict[str, float], nikud_datasets: set[str], target_prob: float
 ) -> float:
     """Effective per-sample nikud target for each nikud-bearing dataset in a curriculum phase
-    so the overall phase mix hits `target_prob` bottom-line (capped at 1.0 if impossible)."""
-    share = sum(weight for name, weight in mix.items() if name in nikud_datasets)
-    if share <= 0.0 or target_prob <= 0.0:
+    so the overall phase mix hits `target_prob` bottom-line (capped at 1.0 if impossible).
+    Accepts either normalized probabilities or unnormalized positive weights."""
+    total = sum(mix.values())
+    if total <= 0.0 or target_prob <= 0.0:
+        return 0.0
+    share = sum(weight for name, weight in mix.items() if name in nikud_datasets) / total
+    if share <= 0.0:
         return 0.0
     return min(1.0, target_prob / share)
 

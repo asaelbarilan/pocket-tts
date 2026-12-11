@@ -823,6 +823,9 @@ def test_nikud_target_prob_phase_math_and_fixed_draws(tmp_path, silent_audio):
     eff = phase_nikud_target(mix, nikud_ds, 0.20)
     assert eff == pytest.approx(0.20 / 0.3641, abs=1e-4)
     assert eff * sum(mix[k] for k in nikud_ds) == pytest.approx(0.20, abs=1e-6)
+    # Unnormalized relative weights (as written in semcross YAML) give the exact same result.
+    raw_mix = {k: v * 132.791103 for k, v in mix.items()}
+    assert phase_nikud_target(raw_mix, nikud_ds, 0.20) == pytest.approx(eff, abs=1e-6)
     # Capped at 1.0 when nikud-bearing share is smaller than target.
     assert phase_nikud_target({"committee": 0.1, "audio_v2": 0.9}, {"committee"}, 0.20) == 1.0
     assert phase_nikud_target({"audio_v2": 1.0}, {"committee"}, 0.20) == 0.0
