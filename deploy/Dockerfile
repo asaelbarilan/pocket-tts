@@ -16,6 +16,11 @@ ARG TORCH_INDEX=cpu
 RUN pip install torch==2.13.0 --index-url https://download.pytorch.org/whl/${TORCH_INDEX}
 COPY deploy/requirements.txt deploy/requirements.txt
 RUN pip install -r deploy/requirements.txt
+# The CUDA image must use the GPU wheel (which also provides the CPU execution provider).
+# Installing both distributions leaves overlapping files in the onnxruntime package.
+RUN if [ "${TORCH_INDEX}" != "cpu" ]; then \
+      pip uninstall -y onnxruntime && pip install onnxruntime-gpu==1.31.0; \
+    fi
 
 # MILIM-Bench (renikud/MILIM-Bench), the whole dataset repo, downloaded at build time and pinned
 # to a revision; the server reads data/gold.tsv from it for the test page's sample picker.
