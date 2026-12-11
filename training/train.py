@@ -598,6 +598,9 @@ def make_loader(
     resolved_target = (
         args.data.nikud_target_prob if nikud_target_prob is _UNSET else nikud_target_prob
     )
+    # In a curriculum with nikud_target_prob enabled, non-nikud datasets pass
+    # nikud_target_prob=None to skip partitioning; clear sentence-level full_prob too.
+    nikud_disabled = resolved_target is None and args.data.nikud_sample_prob is None
     return DataLoader(
         jsonl,
         tokenize,
@@ -612,9 +615,11 @@ def make_loader(
         shuffle=shuffle,
         alt_words_sample_prob=args.data.alt_words_sample_prob,
         alt_word_swap_prob=args.data.alt_word_swap_prob,
-        nikud_word_prob=args.data.nikud_word_prob,
+        nikud_word_prob=0.0
+        if (nikud_disabled and args.data.nikud_target_prob is not None)
+        else args.data.nikud_word_prob,
         nikud_sample_prob=args.data.nikud_sample_prob,
-        nikud_full_prob=args.data.nikud_full_prob,
+        nikud_full_prob=0.0 if nikud_disabled else args.data.nikud_full_prob,
         nikud_target_prob=resolved_target,
         fixed_draws=fixed_draws,
     )

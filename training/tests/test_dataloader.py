@@ -851,3 +851,45 @@ def test_nikud_target_prob_phase_math_and_fixed_draws(tmp_path, silent_audio):
             nikud_sample_prob=0.5,
             nikud_target_prob=0.2,
         )
+
+
+def test_make_loader_handles_non_nikud_curriculum_dataset_when_target_enabled(tmp_path):
+    from types import SimpleNamespace
+
+    from training.args import DataArgs, TrainArgs
+    from training.train import make_loader
+
+    plain_manifest = tmp_path / "plain.jsonl"
+    plain_manifest.write_text(
+        json.dumps({"path": "x.wav", "duration": 2.0, "transcript": "hello world"}) + "\n"
+    )
+    args = TrainArgs(data=DataArgs(nikud_target_prob=0.2, nikud_full_prob=0.5, nikud_word_prob=0.5))
+    mimi = SimpleNamespace(sample_rate=SR, frame_rate=12.5)
+    # Non-nikud dataset in a curriculum explicitly passes nikud_target_prob=None.
+    loader = make_loader(
+        str(plain_manifest),
+        args,
+        lambda t: [1],
+        mimi,
+        0,
+        1,
+        seed=0,
+        shuffle=True,
+        nikud_target_prob=None,
+    )
+    assert loader.text_aug.nikud_full_prob == 0.0
+    assert loader.text_aug.nikud_word_prob == 0.0
+
+    # Validation on a plain dataset uses the default (_UNSET -> args.data.nikud_target_prob).
+    val_loader = make_loader(
+        str(plain_manifest),
+        args,
+        lambda t: [1],
+        mimi,
+        0,
+        1,
+        seed=0,
+        shuffle=False,
+        fixed_draws=True,
+    )
+    assert val_loader.text_aug.nikud_sample_prob == 0.0
