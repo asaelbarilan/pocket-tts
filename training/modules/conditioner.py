@@ -11,6 +11,7 @@ from torch import nn
 
 from pocket_tts.conditioners.base import TokenizedText
 from pocket_tts.conditioners.semantic import fuse_rows, is_cross_attn_conditioner
+from pocket_tts.conditioners.semantic_cross_attn import has_diacritics
 
 from ..args import TrainArgs
 
@@ -83,6 +84,11 @@ def build_sequences_with_conditions(
     if fusion is not None:
         if is_cross_attn_conditioner(fusion):
             if not force_null:
+                tower_drop_mask: dict[str, torch.Tensor] | None = None
+                if cfg_dropout and args.nikud_renikud_dropout > 0.0 and texts is not None:
+                    is_nikud = torch.tensor([has_diacritics(t) for t in texts], dtype=torch.bool)
+                    drop_renikud = is_nikud & (torch.rand(B) < args.nikud_renikud_dropout)
+                    tower_drop_mask = {"renikud_plus": drop_renikud}
                 semantic_context = fusion.prepare_context(
                     texts=texts,
                     tokens=text_tokens,
@@ -91,6 +97,7 @@ def build_sequences_with_conditions(
                     sp=fl.conditioner.tokenizer.sp,
                     device=device,
                     is_full_sequence=False,
+                    tower_drop_mask=tower_drop_mask,
                 )
         else:
             text_emb = fuse_rows(fusion, texts, text_tokens, text_emb, fl.conditioner.tokenizer.sp)

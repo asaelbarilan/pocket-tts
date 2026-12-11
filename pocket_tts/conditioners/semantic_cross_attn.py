@@ -39,8 +39,9 @@ Frozen encoders live outside the nn.Module tree (via `_EncoderSlot`), never ente
 from __future__ import annotations
 
 import math
+import re
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -64,6 +65,17 @@ from pocket_tts.utils.config import SemanticConditionerConfig
 # whole sentences/chunks smoothly.
 INTERVAL_ROPE_MIN_PERIOD = 0.25
 INTERVAL_ROPE_MAX_PERIOD = 512.0
+
+# Hebrew niqqud, dagesh, shin/sin dots, and cantillation (same range as semantic_renikud._MARKS).
+_HEBREW_DIACRITIC_RE = re.compile("[\u0591-\u05bd\u05bf\u05c1\u05c2\u05c4\u05c5\u05c7]")
+
+
+def has_diacritics(text: str) -> bool:
+    """True when `text` contains at least one Hebrew diacritic / niqqud mark (after NFD so
+    Hebrew presentation forms like U+FB2A..U+FB4F are detected too)."""
+    if not text:
+        return False
+    return _HEBREW_DIACRITIC_RE.search(unicodedata.normalize("NFD", text)) is not None
 
 
 # ------------------------------------------------------------------------------------------
@@ -586,8 +598,14 @@ class SemanticCrossAttentionConditioner(_EncoderSlot, nn.Module):
         sp: sentencepiece.SentencePieceProcessor,
         device: torch.device,
         is_full_sequence: bool = False,
+        tower_drop_mask: Mapping[str, torch.Tensor] | None = None,
     ) -> SemanticCrossAttnContext:
-        """Run each frozen encoder once per row and build the shared batched tau-aligned context."""
+        """Run each frozen encoder once per row and build the shared batched tau-aligned context.
+
+        `tower_drop_mask` (training only): optional mapping from encoder name (e.g.
+        `"renikud_plus"`) to a `[B]` bool tensor; rows where True skip that tower's encoder input
+        so all query heads for that tower attend exclusively to the position-invariant sink.
+        """
         if texts is None or len(texts) != len(tokens):
             raise ValueError(
                 "semantic conditioning needs the text of every row (texts=...), "
@@ -611,18 +629,41 @@ class SemanticCrossAttentionConditioner(_EncoderSlot, nn.Module):
 
         encoders = self.encoders
         tower_contexts: list[_TowerContext] = []
+        applied_drops: dict[str, torch.Tensor] = {}
         for k, (cfg, encoder) in enumerate(zip(self.configs, encoders, strict=True)):
             layers = list(range(cfg.first_layer, cfg.last_layer + 1))
+            drop_col: torch.Tensor | None = None
+            if tower_drop_mask is not None:
+                drop_col = tower_drop_mask.get(cfg.encoder)
+                if drop_col is None:
+                    drop_col = tower_drop_mask.get(self.names[k])
+                if drop_col is not None:
+                    if drop_col.shape != (bsz,):
+                        raise ValueError(
+                            f"tower_drop_mask[{cfg.encoder!r}] must have shape ({bsz},), "
+                            f"got {tuple(drop_col.shape)}"
+                        )
+                    applied_drops[self.names[k]] = drop_col.to(dtype=torch.bool)
             per_row_hidden: list[torch.Tensor] = []
             per_row_ts: list[torch.Tensor] = []
             per_row_te: list[torch.Tensor] = []
             per_row_val: list[torch.Tensor] = []
             per_row_ov: list[torch.Tensor] = []
             per_row_cov: list[torch.Tensor] = []
-            for text, sp_spans in zip(texts, sp_spans_batch, strict=True):
-                d_ids, d_spans = encoder.tokenize(text)
-                h = encoder.encode(d_ids, layers, device).float()  # [L_band, Ne, H]
-                ts, te, val, ov, cov = build_tau_alignment(text, sp_spans, d_spans)
+            for b, (text, sp_spans) in enumerate(zip(texts, sp_spans_batch, strict=True)):
+                if drop_col is not None and bool(drop_col[b]):
+                    h = torch.zeros(
+                        (len(layers), 0, cfg.hidden_size), dtype=torch.float32, device=device
+                    )
+                    ts = torch.zeros(0, dtype=torch.float32)
+                    te = torch.zeros(0, dtype=torch.float32)
+                    val = torch.zeros(0, dtype=torch.bool)
+                    ov = torch.zeros((row_lens[b], 0), dtype=torch.float32)
+                    cov = torch.zeros(row_lens[b], dtype=torch.float32)
+                else:
+                    d_ids, d_spans = encoder.tokenize(text)
+                    h = encoder.encode(d_ids, layers, device).float()  # [L_band, Ne, H]
+                    ts, te, val, ov, cov = build_tau_alignment(text, sp_spans, d_spans)
                 per_row_hidden.append(h)
                 per_row_ts.append(ts)
                 per_row_te.append(te)
@@ -674,11 +715,18 @@ class SemanticCrossAttentionConditioner(_EncoderSlot, nn.Module):
             is_full_sequence=is_full_sequence,
         )
         if self.training:
-            self.__dict__["_pending_cover"] = self._compute_cover_stats(ctx, row_lens)
+            self.__dict__["_pending_cover"] = self._compute_cover_stats(
+                ctx, row_lens, texts=texts, applied_drops=applied_drops
+            )
         return ctx
 
     def _compute_cover_stats(
-        self, ctx: SemanticCrossAttnContext, row_lens: list[int]
+        self,
+        ctx: SemanticCrossAttnContext,
+        row_lens: list[int],
+        *,
+        texts: Sequence[str] | None = None,
+        applied_drops: Mapping[str, torch.Tensor] | None = None,
     ) -> dict[str, torch.Tensor]:
         with torch.no_grad():
             lmax = ctx.max_text_len
@@ -695,6 +743,15 @@ class SemanticCrossAttentionConditioner(_EncoderSlot, nn.Module):
                 if len(self.names) > 1:
                     out[f"cover_{name}"] = c
             out["cover"] = torch.stack(covers).mean()
+            if texts:
+                out["nikud_row_frac"] = torch.tensor(
+                    sum(has_diacritics(t) for t in texts) / len(texts),
+                    device=dev,
+                    dtype=torch.float32,
+                )
+            if applied_drops:
+                for name, mask in applied_drops.items():
+                    out[f"drop_{name}"] = mask.float().mean().to(dev)
             return out
 
     def collect_block_stats(self) -> None:

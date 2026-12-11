@@ -300,8 +300,43 @@ def test_cross_attn_config_defaults_and_validation():
     )
     train_args = load_args(train_cfg_path)
     assert train_args.semantic_mode == "cross_attn"
-    assert train_args.cross_attn_layers == [2, 5, 13, 17]
+    assert train_args.cross_attn_layers == [2, 5, 8, 12]
     assert len(train_args.semantic_conditioners) == 2
+    assert (
+        train_args.semantic_conditioners[0]["first_layer"],
+        train_args.semantic_conditioners[0]["last_layer"],
+    ) == (12, 18)
+    assert (
+        train_args.semantic_conditioners[1]["first_layer"],
+        train_args.semantic_conditioners[1]["last_layer"],
+    ) == (19, 24)
+    assert train_args.data.nikud_target_prob == 0.2
+    assert train_args.data.nikud_full_prob == 0.5
+    assert train_args.data.nikud_word_prob == 0.5
+    assert train_args.nikud_renikud_dropout == 0.25
+
+    semcross_03_path = (
+        Path(__file__).resolve().parents[1]
+        / "training"
+        / "configs"
+        / "finetune_hebrew_semcross_03_120k_numeric20.yaml"
+    )
+    semcross_03 = load_args(semcross_03_path)
+    assert semcross_03.semantic_mode == "cross_attn"
+    assert semcross_03.cross_attn_layers == [2, 5, 8, 12]
+    assert (
+        semcross_03.semantic_conditioners[0]["first_layer"],
+        semcross_03.semantic_conditioners[0]["last_layer"],
+    ) == (12, 18)
+    assert (
+        semcross_03.semantic_conditioners[1]["first_layer"],
+        semcross_03.semantic_conditioners[1]["last_layer"],
+    ) == (19, 24)
+    assert semcross_03.data.nikud_target_prob == 0.2
+    assert semcross_03.data.nikud_full_prob == 0.5
+    assert semcross_03.data.nikud_word_prob == 0.5
+    assert semcross_03.nikud_renikud_dropout == 0.25
+    assert semcross_03.run_dir == Path("runs/semcross-03")
 
     # Invalid configs are rejected.
     with pytest.raises(ValueError, match="requires semantic_conditioner"):
@@ -601,3 +636,93 @@ def test_checkpoints_safetensors_and_cross_mode_rejection(sp, tmp_path: Path):
         cloned.semantic_fusion.blocks[0].q_proj.weight
         is not xattn.flow_lm.semantic_fusion.blocks[0].q_proj.weight
     )
+
+
+def test_has_diacritics_detection():
+    from pocket_tts.conditioners.semantic_cross_attn import has_diacritics
+
+    assert has_diacritics("שָׁלוֹם עולם")
+    assert has_diacritics("כל העולם כֻּלּוֹ")  # single diacritized word
+    assert has_diacritics("\ufb2aלום")  # Hebrew presentation form (shin with shin dot)
+    assert not has_diacritics("כל העולם כולו גשר צר מאוד.")
+    assert not has_diacritics("ב-14:30 hello ־ ׃")  # maqaf / sof pasuq are punctuation, not marks
+    assert not has_diacritics("")
+
+
+def test_nikud_renikud_dropout_only_drops_renikud_on_diacritized_training_rows(sp):
+    """When a training sentence carries diacritics, `nikud_renikud_dropout` drops the
+    `renikud_plus` tower input with that probability (leaving DictaBERT intact, never dropping
+    plain sentences, never dropping in eval mode, and keeping every parameter in autograd)."""
+    plain_text = "שלום עולם"
+    nikud_text = "שָׁלוֹם עולם"
+
+    # 1. Full drop (p=1.0) on a batch of ONLY diacritized rows exercises the nmax==0 path and
+    #    verifies DDP safety (every parameter gets a finite gradient), zero Renikud calls, and
+    #    intact DictaBERT calls.
+    model = make_trainable(sp, combined_configs(), mode="cross_attn", text_dropout=0.0)
+    model.args.nikud_renikud_dropout = 1.0
+    model.train()
+    enc_dicta, enc_renikud = model.flow_lm.semantic_fusion.encoders
+    enc_dicta.calls = enc_renikud.calls = 0
+
+    toks = [
+        torch.tensor(sp.encode(nikud_text), dtype=torch.long),
+        torch.tensor(sp.encode(nikud_text), dtype=torch.long),
+    ]
+    lat = torch.randn(2, 6, LDIM)
+    mask = torch.ones(2, 6, dtype=torch.bool)
+    voice = torch.randn(2, 3, LDIM)
+
+    loss, metrics = model(lat, mask, toks, voice, texts=[nikud_text, nikud_text])
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert enc_dicta.calls == 2
+    assert enc_renikud.calls == 0
+    assert metrics["semantic_nikud_row_frac"].item() == pytest.approx(1.0)
+    assert metrics["semantic_drop_renikud_plus"].item() == pytest.approx(1.0)
+    assert metrics["semantic_cover_renikud_plus"].item() == pytest.approx(0.0)
+    assert metrics["semantic_cover_dictabert"].item() > 0.0
+    assert all(p.grad is not None for p in model.flow_lm.semantic_fusion.parameters())
+    assert all(torch.isfinite(p.grad).all() for p in model.flow_lm.semantic_fusion.parameters())
+
+    # 2. Mixed batch (1 plain + 1 diacritized) at p=1.0: ONLY the diacritized row drops Renikud.
+    model.zero_grad()
+    enc_dicta.calls = enc_renikud.calls = 0
+    mixed_toks = [
+        torch.tensor(sp.encode(plain_text), dtype=torch.long),
+        torch.tensor(sp.encode(nikud_text), dtype=torch.long),
+    ]
+    _, metrics = model(lat, mask, mixed_toks, voice, texts=[plain_text, nikud_text])
+    assert enc_dicta.calls == 2
+    assert enc_renikud.calls == 1  # ran on plain_text only
+    assert metrics["semantic_nikud_row_frac"].item() == pytest.approx(0.5)
+    assert metrics["semantic_drop_renikud_plus"].item() == pytest.approx(0.5)
+
+    # 3. Eval mode never drops Renikud even on diacritized rows at p=1.0.
+    model.eval()
+    enc_dicta.calls = enc_renikud.calls = 0
+    with torch.no_grad():
+        model(lat, mask, toks, voice, texts=[nikud_text, nikud_text])
+    assert enc_dicta.calls == 2
+    assert enc_renikud.calls == 2
+
+    # 4. Empirical rate check at p=0.25 across 400 diacritized rows + 400 plain rows.
+    model.train()
+    model.args.nikud_renikud_dropout = 0.25
+    torch.manual_seed(0)
+    enc_renikud.calls = 0
+    for _ in range(200):
+        with torch.no_grad():
+            model(lat, mask, toks, voice, texts=[nikud_text, nikud_text])
+    drop_rate_nikud = 1.0 - enc_renikud.calls / 400
+    assert drop_rate_nikud == pytest.approx(0.25, abs=0.05)
+
+    enc_renikud.calls = 0
+    plain_toks = [
+        torch.tensor(sp.encode(plain_text), dtype=torch.long),
+        torch.tensor(sp.encode(plain_text), dtype=torch.long),
+    ]
+    for _ in range(50):
+        with torch.no_grad():
+            model(lat, mask, plain_toks, voice, texts=[plain_text, plain_text])
+    assert enc_renikud.calls == 100  # 0% dropped on plain sentences

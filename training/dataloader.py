@@ -19,6 +19,7 @@ import json
 import logging
 import queue
 import random
+import re
 import threading
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -34,8 +35,10 @@ from pocket_tts.data.audio_utils import convert_audio
 from training.text_augment import (
     DEFAULT_ALT_WORD_SWAP_PROB,
     DEFAULT_ALT_WORDS_SAMPLE_PROB,
+    DEFAULT_NIKUD_FULL_PROB,
     DEFAULT_NIKUD_WORD_PROB,
     TextAugment,
+    check_probability,
     derive_seed,
     render_text,
 )
@@ -43,6 +46,31 @@ from training.text_augment import (
 logger = logging.getLogger(__name__)
 
 STOP_POLL_SEC = 0.1  # how often a prefetch worker blocked on a full queue checks for a stop
+_NIKUD_FIELD_RE = re.compile(r'"nikud"\s*:\s*\[\s*"')
+
+
+def _line_has_nikud(line: str) -> bool:
+    """Fast check whether a manifest JSON line carries a non-empty `nikud` word list."""
+    return '"nikud"' in line and _NIKUD_FIELD_RE.search(line) is not None
+
+
+def manifest_has_nikud(path: str | Path) -> bool:
+    """Return True if at least one row in `path` carries a non-empty `nikud` field."""
+    # Binary chunk scan stops in <1 ms on nikud manifests and avoids per-line decoding on huge
+    # unvocalized manifests (e.g. audio_v2).
+    needle = b'"nikud"'
+    file_path = Path(path)
+    with file_path.open("rb") as f:
+        carry = b""
+        while chunk := f.read(1 << 22):
+            buf = carry + chunk
+            if needle in buf:
+                break
+            carry = buf[-(len(needle) - 1) :]
+        else:
+            return False
+    with file_path.open(encoding="utf-8") as f:
+        return any(_line_has_nikud(line) for line in f)
 
 
 @dataclass
@@ -71,6 +99,9 @@ class Entry:
     # numeric_speech.py): the loader cuts exactly there, never searches for a cut, and trains
     # on `transcript` as written. None: the usual word-boundary cut.
     prompt_end: float | None = None
+    # Per-entry snapshot of TextAugment (used when phase-level nikud targeting updates rates
+    # dynamically across curriculum phases). None falls back to `self.text_aug`.
+    text_aug: TextAugment | None = None
 
 
 @dataclass
@@ -146,10 +177,18 @@ class DataLoader:
         alt_words_sample_prob: float = DEFAULT_ALT_WORDS_SAMPLE_PROB,
         alt_word_swap_prob: float = DEFAULT_ALT_WORD_SWAP_PROB,
         nikud_word_prob: float = DEFAULT_NIKUD_WORD_PROB,
+        nikud_sample_prob: float | None = None,
+        nikud_full_prob: float = DEFAULT_NIKUD_FULL_PROB,
+        nikud_target_prob: float | None = None,
         fixed_draws: bool = False,
     ):
-        """The three probabilities are documented in training/text_augment.py and apply only
+        """The text-variant probabilities are documented in training/text_augment.py and apply only
         to rows carrying `alt_words` / `nikud` (a ValueError outside [0, 1]).
+
+        `nikud_target_prob`, when set, targets that bottom-line fraction of emitted sentences being
+        diacritized (scaling `nikud_sample_prob` down when the manifest already has enough `nikud`
+        rows, or balancing `nikud` vs plain rows during shuffled training when the manifest has
+        fewer). Cannot be combined with `nikud_sample_prob`.
 
         `fixed_draws` (validation) makes every random choice for a row, the cut (or the
         fallback prompt window) and the alt_words/nikud draws, a pure function of
@@ -157,6 +196,10 @@ class DataLoader:
         threads are scheduled. Off (training), the cut comes from the shared `self.rng` and
         each text draw gets a fresh seed, so a row varies from epoch to epoch.
         """
+        if nikud_target_prob is not None and nikud_sample_prob is not None:
+            raise ValueError("set either nikud_target_prob or nikud_sample_prob, not both")
+        if nikud_target_prob is not None:
+            nikud_target_prob = check_probability("nikud_target_prob", nikud_target_prob)
         self.jsonl = jsonl
         self.entries = load_entries(jsonl, rank, world_size)
         self.tokenize = tokenize
@@ -170,11 +213,105 @@ class DataLoader:
         self._failures = 0
         self.rng = random.Random(seed)
         self.seed = seed
-        self.text_aug = TextAugment(alt_words_sample_prob, alt_word_swap_prob, nikud_word_prob)
+        self._alt_words_sample_prob = alt_words_sample_prob
+        self._alt_word_swap_prob = alt_word_swap_prob
+        self._nikud_word_prob = nikud_word_prob
+        self._nikud_full_prob = nikud_full_prob
         self.fixed_draws = fixed_draws
         # A stream of its own, drawn from in `get_entry` only (sequential, outside the
         # pool), so the cut/shuffle stream above is never touched by text augmentation.
         self._text_rng = random.Random(f"text:{seed}")
+        self._nikud_row_rng = random.Random(f"nikud_row:{seed}")
+        self._nikud_indices: list[int] | None = None
+        self._plain_indices: list[int] | None = None
+        self._nikud_target_prob: float | None = None
+        if nikud_target_prob is not None:
+            # Validate full_prob/word_prob upfront before computing per-shard rate.
+            self._base_text_aug = TextAugment(
+                alt_words_sample_prob,
+                alt_word_swap_prob,
+                nikud_word_prob,
+                nikud_sample_prob=0.0,
+                nikud_full_prob=nikud_full_prob,
+            )
+            self.text_aug = self._base_text_aug
+            self._nikud_state: tuple[float | None, TextAugment] = (None, self.text_aug)
+            self.set_nikud_target_prob(nikud_target_prob)
+        else:
+            self._base_text_aug = TextAugment(
+                alt_words_sample_prob,
+                alt_word_swap_prob,
+                nikud_word_prob,
+                nikud_sample_prob=nikud_sample_prob,
+                nikud_full_prob=nikud_full_prob,
+            )
+            self.text_aug = self._base_text_aug
+            self._nikud_state = (None, self.text_aug)
+
+    def _ensure_nikud_partition(self) -> tuple[list[int], list[int]]:
+        if self._nikud_indices is None or self._plain_indices is None:
+            nikud_idx: list[int] = []
+            plain_idx: list[int] = []
+            for i, line in enumerate(self.entries):
+                if _line_has_nikud(line):
+                    nikud_idx.append(i)
+                else:
+                    plain_idx.append(i)
+            self._nikud_indices = nikud_idx
+            self._plain_indices = plain_idx
+        return self._nikud_indices, self._plain_indices
+
+    @property
+    def nikud_row_fraction(self) -> float:
+        """Fraction of this rank's shard rows that carry a `nikud` list."""
+        nikud_idx, _ = self._ensure_nikud_partition()
+        return len(nikud_idx) / max(1, len(self.entries))
+
+    def set_nikud_target_prob(self, target: float | None) -> None:
+        """Set (or update on a curriculum phase change) the target bottom-line fraction of
+        diacritized sentences emitted by this loader."""
+        if target is None:
+            self._nikud_target_prob = None
+            self.text_aug = self._base_text_aug
+            self._nikud_state = (None, self.text_aug)
+            return
+        target = check_probability("nikud_target_prob", target)
+        self._nikud_target_prob = target
+        nikud_idx, plain_idx = self._ensure_nikud_partition()
+        frac = len(nikud_idx) / max(1, len(self.entries))
+        if frac == 0.0 or target == 0.0:
+            aug = TextAugment(
+                self._alt_words_sample_prob,
+                self._alt_word_swap_prob,
+                self._nikud_word_prob,
+                nikud_sample_prob=0.0,
+                nikud_full_prob=self._nikud_full_prob,
+            )
+            oversample: float | None = None
+        elif target <= frac or self.fixed_draws or not self.shuffle or not plain_idx:
+            # Manifest already has enough nikud rows (or fixed/unshuffled eval): no row balancing.
+            aug = TextAugment(
+                self._alt_words_sample_prob,
+                self._alt_word_swap_prob,
+                self._nikud_word_prob,
+                nikud_sample_prob=min(1.0, target / frac),
+                nikud_full_prob=self._nikud_full_prob,
+            )
+            oversample = None
+        else:
+            # Shuffled training where target exceeds manifest nikud coverage: draw from the
+            # nikud pool with probability `target` (vocalized 100% of the time, split by
+            # nikud_full_prob / nikud_word_prob) and from the plain pool otherwise.
+            aug = TextAugment(
+                self._alt_words_sample_prob,
+                self._alt_word_swap_prob,
+                self._nikud_word_prob,
+                nikud_sample_prob=1.0,
+                nikud_full_prob=self._nikud_full_prob,
+            )
+            oversample = target
+        self.text_aug = aug
+        self._nikud_state = (oversample, aug)
 
     text_aug = TextAugment()  # class default for loaders built without __init__ (tests)
 
@@ -224,7 +361,7 @@ class DataLoader:
             entry.alt_words,
             first_word,
             entry.text_seed,
-            self.text_aug,
+            entry.text_aug if entry.text_aug is not None else self.text_aug,
         )
 
     def _sample(self, entry: Entry) -> tuple[np.ndarray, torch.Tensor, np.ndarray, int, str]:
@@ -334,17 +471,18 @@ class DataLoader:
         )
         return wav, tokens, prompt, length, entry.transcript
 
-    def get_entry(self, index: int) -> Entry:
+    def get_entry(self, index: int, text_aug: TextAugment | None = None) -> Entry:
         d = json.loads(self.entries[index])
         start = float(d.get("start", 0.0))
         words = d.get("words")
         alt_words, nikud = d.get("alt_words"), d.get("nikud")
+        aug = text_aug if text_aug is not None else self.text_aug
         text_seed = cut_seed = None
         if self.fixed_draws:
             cut_seed = derive_seed(self.seed, d["path"], start)
         # Only rows with something to vary (and only while a feature that applies to them is
         # on) get a seed, so every other row draws nothing, bit-identical to before.
-        if words and self.text_aug.wants(bool(alt_words), bool(nikud)):
+        if words and aug.wants(bool(alt_words), bool(nikud)):
             text_seed = cut_seed if self.fixed_draws else self._text_rng.getrandbits(63)
         return Entry(
             d["path"],
@@ -358,6 +496,7 @@ class DataLoader:
             cut_seed,
             tail_gap=d.get("tail_gap"),
             prompt_end=d.get("prompt_end"),
+            text_aug=aug,
         )
 
     def _sample_or_none(self, entry: Entry) -> tuple | None:
@@ -394,47 +533,118 @@ class DataLoader:
                 f"{self.batch_size}: a batch can never be filled. Lower batch_size, "
                 "use fewer ranks, or point at a larger manifest."
             )
-        while True:
-            yielded = 0
-            order = list(range(len(self.entries)))
-            if self.shuffle:
-                self.rng.shuffle(order)
+        if self._nikud_target_prob is None:
+            while True:
+                yielded = 0
+                order = list(range(len(self.entries)))
+                if self.shuffle:
+                    self.rng.shuffle(order)
+                samples = []
+                for chunk_start in range(0, len(order), self.batch_size):
+                    chunk = order[chunk_start : chunk_start + self.batch_size]
+                    # Parse sequentially, outside the pool: get_entry is GIL-bound
+                    # (unlike sphn's audio reads), so parsing it on the worker
+                    # threads just contends with itself instead of overlapping.
+                    chunk_entries = [self.get_entry(i) for i in chunk]
+                    got = [
+                        s for s in pool.map(self._sample_or_none, chunk_entries) if s is not None
+                    ]
+                    samples.extend(got)
+                    if len(samples) < self.batch_size:
+                        continue
+                    batch, samples = samples[: self.batch_size], samples[self.batch_size :]
+                    yielded += 1
+                    yield self._collate(batch)
+                if not yielded:
+                    raise ValueError(
+                        f"no readable samples in {self.jsonl}: every entry failed to load "
+                        f"({self._failures} failures). Check the paths in the manifest."
+                    )
+        else:
+            # Target-rate mode: supports both uniform drawing (when target <= manifest coverage)
+            # and balanced nikud/plain pool drawing (when target > manifest coverage), including
+            # live transitions when a curriculum phase updates `set_nikud_target_prob`.
+            order_deck: list[int] = []
+            order_pos = 0
+            nikud_deck: list[int] = []
+            nikud_pos = 0
+            plain_deck: list[int] = []
+            plain_pos = 0
             samples = []
-            for chunk_start in range(0, len(order), self.batch_size):
-                chunk = order[chunk_start : chunk_start + self.batch_size]
-                # Parse sequentially, outside the pool: get_entry is GIL-bound
-                # (unlike sphn's audio reads), so parsing it on the worker
-                # threads just contends with itself instead of overlapping.
-                chunk_entries = [self.get_entry(i) for i in chunk]
+            attempted = 0
+            yielded = 0
+
+            def next_uniform() -> int:
+                nonlocal order_deck, order_pos
+                if order_pos >= len(order_deck):
+                    order_deck = list(range(len(self.entries)))
+                    if self.shuffle:
+                        self.rng.shuffle(order_deck)
+                    order_pos = 0
+                idx = order_deck[order_pos]
+                order_pos += 1
+                return idx
+
+            def next_from_pool(is_nikud: bool) -> int:
+                nonlocal nikud_deck, nikud_pos, plain_deck, plain_pos
+                nikud_idx, plain_idx = self._ensure_nikud_partition()
+                if is_nikud:
+                    if nikud_pos >= len(nikud_deck):
+                        nikud_deck = list(nikud_idx)
+                        self._nikud_row_rng.shuffle(nikud_deck)
+                        nikud_pos = 0
+                    idx = nikud_deck[nikud_pos]
+                    nikud_pos += 1
+                    return idx
+                if plain_pos >= len(plain_deck):
+                    plain_deck = list(plain_idx)
+                    self._nikud_row_rng.shuffle(plain_deck)
+                    plain_pos = 0
+                idx = plain_deck[plain_pos]
+                plain_pos += 1
+                return idx
+
+            while True:
+                oversample_prob, aug = self._nikud_state
+                if oversample_prob is None:
+                    chunk = [next_uniform() for _ in range(self.batch_size)]
+                else:
+                    chunk = [
+                        next_from_pool(self._nikud_row_rng.random() < oversample_prob)
+                        for _ in range(self.batch_size)
+                    ]
+                attempted += len(chunk)
+                chunk_entries = [self.get_entry(i, aug) for i in chunk]
                 got = [s for s in pool.map(self._sample_or_none, chunk_entries) if s is not None]
                 samples.extend(got)
-                if len(samples) < self.batch_size:
-                    continue
-                batch, samples = samples[: self.batch_size], samples[self.batch_size :]
-                yielded += 1
-                wavs, tokens, prompts, prompt_lens, texts = zip(*batch, strict=True)
-                max_len = max(len(w) for w in wavs)
-                audio = torch.zeros(len(wavs), 1, max_len)
-                frames = torch.zeros(len(wavs), dtype=torch.long)
-                for b, w in enumerate(wavs):
-                    audio[b, 0, : len(w)] = torch.from_numpy(w)
-                    frames[b] = max(1, int(len(w) * self.frame_rate / self.sample_rate))
-                max_prompt = max(len(p) for p in prompts)
-                voice = torch.zeros(len(prompts), 1, max_prompt)
-                for b, pr in enumerate(prompts):
-                    voice[b, 0, : len(pr)] = torch.from_numpy(pr)
-                num_voice_prompt_frames = torch.tensor(
-                    [max(1, int(n * self.frame_rate / self.sample_rate)) for n in prompt_lens],
-                    dtype=torch.long,
-                )
-                yield Batch(
-                    audio, frames, list(tokens), voice, num_voice_prompt_frames, list(texts)
-                )
-            if not yielded:
-                raise ValueError(
-                    f"no readable samples in {self.jsonl}: every entry failed to load "
-                    f"({self._failures} failures). Check the paths in the manifest."
-                )
+                if len(samples) >= self.batch_size:
+                    batch, samples = samples[: self.batch_size], samples[self.batch_size :]
+                    yielded += 1
+                    attempted = 0
+                    yield self._collate(batch)
+                elif yielded == 0 and attempted >= len(self.entries):
+                    raise ValueError(
+                        f"no readable samples in {self.jsonl}: every entry failed to load "
+                        f"({self._failures} failures). Check the paths in the manifest."
+                    )
+
+    def _collate(self, batch: list[tuple]) -> Batch:
+        wavs, tokens, prompts, prompt_lens, texts = zip(*batch, strict=True)
+        max_len = max(len(w) for w in wavs)
+        audio = torch.zeros(len(wavs), 1, max_len)
+        frames = torch.zeros(len(wavs), dtype=torch.long)
+        for b, w in enumerate(wavs):
+            audio[b, 0, : len(w)] = torch.from_numpy(w)
+            frames[b] = max(1, int(len(w) * self.frame_rate / self.sample_rate))
+        max_prompt = max(len(p) for p in prompts)
+        voice = torch.zeros(len(prompts), 1, max_prompt)
+        for b, pr in enumerate(prompts):
+            voice[b, 0, : len(pr)] = torch.from_numpy(pr)
+        num_voice_prompt_frames = torch.tensor(
+            [max(1, int(n * self.frame_rate / self.sample_rate)) for n in prompt_lens],
+            dtype=torch.long,
+        )
+        return Batch(audio, frames, list(tokens), voice, num_voice_prompt_frames, list(texts))
 
 
 def _prefetch(iterator: Iterator[Batch], depth: int = 4) -> Iterator[Batch]:

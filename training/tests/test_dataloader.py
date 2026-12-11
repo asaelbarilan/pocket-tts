@@ -707,3 +707,144 @@ def test_get_entry_reads_tail_gap(tmp_path):
     row = dict(_fixture_rows()[0], tail_gap=240)
     assert _text_loader(tmp_path, [row], []).get_entry(0).tail_gap == 240
     assert _text_loader(tmp_path, _fixture_rows()[:1], []).get_entry(0).tail_gap is None
+
+
+# ------------------------------------------------------------------ bottom-line nikud targeting
+
+
+def test_manifest_has_nikud_detection(tmp_path):
+    from training.dataloader import manifest_has_nikud
+
+    plain_m = tmp_path / "plain.jsonl"
+    plain_m.write_text(
+        json.dumps({"path": "a.wav", "duration": 2.0, "transcript": "hello", "nikud": []})
+        + "\n"
+        + json.dumps({"path": "b.wav", "duration": 2.0, "transcript": "world", "nikud": None})
+        + "\n"
+    )
+    assert not manifest_has_nikud(plain_m)
+
+    nikud_m = tmp_path / "nikud.jsonl"
+    nikud_m.write_text(
+        json.dumps({"path": "a.wav", "duration": 2.0, "transcript": "hello"})
+        + "\n"
+        + json.dumps({"path": "b.wav", "duration": 2.0, "transcript": "שלום", "nikud": ["שָׁלוֹם"]})
+        + "\n"
+    )
+    assert manifest_has_nikud(nikud_m)
+
+
+def _nikud_mix_rows(total=100, nikud_count=30):
+    """Manifest mimicking committee/plenum: 30% of rows carry `nikud`, 70% do not."""
+    base_words = [{"word": f"מילה{i}", "start": 0.4 * i, "end": 0.4 * i + 0.35} for i in range(12)]
+    base_nikud = [f"מִילָה{i}" for i in range(12)]
+    rows = []
+    for idx in range(total):
+        row = {
+            "path": "x.wav",
+            "start": 10.0 * idx,
+            "duration": 5.0,
+            "transcript": " ".join(w["word"] for w in base_words),
+            "words": base_words,
+        }
+        if idx < nikud_count:
+            row["nikud"] = base_nikud
+        rows.append(row)
+    return rows
+
+
+@pytest.mark.parametrize("target", [0.20, 0.55])
+def test_nikud_target_prob_hits_bottom_line_with_half_full_half_partial(
+    tmp_path, silent_audio, target
+):
+    from pocket_tts.conditioners.semantic_cross_attn import has_diacritics
+
+    rows = _nikud_mix_rows(total=100, nikud_count=30)
+    manifest = tmp_path / f"nikud_{target}.jsonl"
+    manifest.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows))
+    loader = DataLoader(
+        str(manifest),
+        lambda text: [1],
+        8,
+        SR,
+        12.5,
+        30.0,
+        5.0,
+        0,
+        1,
+        seed=7,
+        shuffle=True,
+        alt_words_sample_prob=0.0,
+        nikud_word_prob=0.5,
+        nikud_full_prob=0.5,
+        nikud_target_prob=target,
+    )
+    assert loader.nikud_row_fraction == pytest.approx(0.30)
+    batches = iter(loader)
+    try:
+        full = partial = plain = 0
+        partial_fracs = []
+        for _ in range(150):  # 1,200 sentences
+            batch = next(batches)
+            for text in batch.texts:
+                words = text.split()
+                marked = sum(has_diacritics(w) for w in words)
+                if marked == 0:
+                    plain += 1
+                elif marked == len(words):
+                    full += 1
+                else:
+                    partial += 1
+                    partial_fracs.append(marked / len(words))
+    finally:
+        batches.close()
+    total_seen = full + partial + plain
+    assert (full + partial) / total_seen == pytest.approx(target, abs=0.04)
+    assert full / total_seen == pytest.approx(target / 2, abs=0.03)
+    assert partial / total_seen == pytest.approx(target / 2, abs=0.03)
+    assert sum(partial_fracs) / len(partial_fracs) == pytest.approx(0.50, abs=0.05)
+
+
+def test_nikud_target_prob_phase_math_and_fixed_draws(tmp_path, silent_audio):
+    from training.train import phase_nikud_target
+
+    # semcross-02 Phase 7 mix: ~36.4% nikud-bearing datasets -> needs ~54.9% per nikud dataset.
+    mix = {
+        "committee": 0.2058,
+        "plenum": 0.1553,
+        "recital": 0.0030,
+        "audio_v2": 0.3462,
+        "numeric_speech": 0.2469,
+        "crowd": 0.0272,
+        "hifitts2": 0.0116,
+        "libritts_r": 0.0040,
+    }
+    nikud_ds = {"committee", "plenum", "recital"}
+    eff = phase_nikud_target(mix, nikud_ds, 0.20)
+    assert eff == pytest.approx(0.20 / 0.3641, abs=1e-4)
+    assert eff * sum(mix[k] for k in nikud_ds) == pytest.approx(0.20, abs=1e-6)
+    # Capped at 1.0 when nikud-bearing share is smaller than target.
+    assert phase_nikud_target({"committee": 0.1, "audio_v2": 0.9}, {"committee"}, 0.20) == 1.0
+    assert phase_nikud_target({"audio_v2": 1.0}, {"committee"}, 0.20) == 0.0
+
+    # Validation (`fixed_draws=True`) never oversamples rows, only scales `nikud_sample_prob`.
+    loader = _text_loader(
+        tmp_path,
+        _nikud_mix_rows(total=20, nikud_count=6),
+        [],
+        fixed_draws=True,
+        nikud_word_prob=0.5,
+        nikud_full_prob=0.5,
+        nikud_target_prob=0.55,
+    )
+    assert loader._nikud_state[0] is None
+    assert loader.text_aug.nikud_sample_prob == 1.0
+
+    with pytest.raises(ValueError, match="not both"):
+        _text_loader(
+            tmp_path,
+            _nikud_mix_rows(total=10, nikud_count=3),
+            [],
+            nikud_sample_prob=0.5,
+            nikud_target_prob=0.2,
+        )

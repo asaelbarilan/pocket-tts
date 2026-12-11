@@ -42,7 +42,7 @@ from training.curriculum import (
     count_lines,
     plan_validation,
 )
-from training.dataloader import DataLoader, encode_batch
+from training.dataloader import DataLoader, encode_batch, manifest_has_nikud
 from training.distributed import (
     any_across_ranks,
     avg_across_ranks,
@@ -276,8 +276,33 @@ def main(config_path: str) -> None:
     else:
         schedule = MixSchedule(curriculum, args.grad_accum_steps * run.world_size)
         schedule.fast_forward(start_step)
+        nikud_datasets: set[str] = set()
+        if args.data.nikud_target_prob is not None:
+            nikud_datasets = {
+                name
+                for name in curriculum.train_names
+                if manifest_has_nikud(curriculum.datasets[name].train_jsonl)
+            }
+            if rank == 0:
+                logger.info(
+                    "nikud bottom-line target %.1f%% (full %.0f%%, partial word_prob %.0f%%); "
+                    "nikud-bearing datasets: %s",
+                    100 * args.data.nikud_target_prob,
+                    100 * args.data.nikud_full_prob,
+                    100 * args.data.nikud_word_prob,
+                    sorted(nikud_datasets) or "none",
+                )
+        open_loaders: dict[str, DataLoader] = {}
+        active_phase = curriculum.phase_index(start_step)
 
         def open_stream(name: str) -> Stream:
+            nikud_target = (
+                phase_nikud_target(
+                    curriculum.phases[active_phase].mix, nikud_datasets, args.data.nikud_target_prob
+                )
+                if args.data.nikud_target_prob is not None and name in nikud_datasets
+                else None
+            )
             loader = make_loader(
                 curriculum.datasets[name].train_jsonl,
                 args,
@@ -287,7 +312,9 @@ def main(config_path: str) -> None:
                 run.world_size,
                 seed=args.seed + rank,
                 shuffle=args.data.shuffle,
+                nikud_target_prob=nikud_target,
             )
+            open_loaders[name] = loader
             return iter(loader), len(loader.entries)
 
         mixed = CurriculumLoader(schedule, open_stream, rank, run.world_size, args.batch_size)
@@ -338,7 +365,33 @@ def main(config_path: str) -> None:
             group["lr"] = lr * group.get("lr_scale", 1.0)
         if curriculum is not None and curriculum.phase_index(step) != current_phase:
             current_phase = curriculum.phase_index(step)
+            active_phase = current_phase
             mix = curriculum.phases[current_phase].mix
+            if args.data.nikud_target_prob is not None:
+                eff_nikud = phase_nikud_target(mix, nikud_datasets, args.data.nikud_target_prob)
+                for ds_name, ds_loader in open_loaders.items():
+                    if ds_name in nikud_datasets:
+                        ds_loader.set_nikud_target_prob(eff_nikud)
+                if rank == 0:
+                    nikud_share = sum(w for n, w in mix.items() if n in nikud_datasets)
+                    if args.data.nikud_target_prob > nikud_share:
+                        logger.warning(
+                            "curriculum phase %d: nikud-bearing datasets are only %.1f%% of the "
+                            "mix, capping bottom-line nikud rate at %.1f%% (target %.1f%%)",
+                            current_phase + 1,
+                            100 * nikud_share,
+                            100 * nikud_share,
+                            100 * args.data.nikud_target_prob,
+                        )
+                    else:
+                        logger.info(
+                            "curriculum phase %d: nikud per-dataset target=%.1f%% "
+                            "(mix share %.1f%% -> bottom-line %.1f%%)",
+                            current_phase + 1,
+                            100 * eff_nikud,
+                            100 * nikud_share,
+                            100 * nikud_share * eff_nikud,
+                        )
             if rank == 0:
                 shown = ", ".join(f"{name} {share:.1%}" for name, share in mix.items())
                 logger.info(
@@ -511,6 +564,20 @@ def main(config_path: str) -> None:
     shutdown_distributed()
 
 
+def phase_nikud_target(
+    mix: dict[str, float], nikud_datasets: set[str], target_prob: float
+) -> float:
+    """Effective per-sample nikud target for each nikud-bearing dataset in a curriculum phase
+    so the overall phase mix hits `target_prob` bottom-line (capped at 1.0 if impossible)."""
+    share = sum(weight for name, weight in mix.items() if name in nikud_datasets)
+    if share <= 0.0 or target_prob <= 0.0:
+        return 0.0
+    return min(1.0, target_prob / share)
+
+
+_UNSET = object()
+
+
 def make_loader(
     jsonl: str,
     args: TrainArgs,
@@ -522,7 +589,11 @@ def make_loader(
     seed: int,
     shuffle: bool,
     fixed_draws: bool = False,
+    nikud_target_prob: float | None | object = _UNSET,
 ) -> DataLoader:
+    resolved_target = (
+        args.data.nikud_target_prob if nikud_target_prob is _UNSET else nikud_target_prob
+    )
     return DataLoader(
         jsonl,
         tokenize,
@@ -538,6 +609,9 @@ def make_loader(
         alt_words_sample_prob=args.data.alt_words_sample_prob,
         alt_word_swap_prob=args.data.alt_word_swap_prob,
         nikud_word_prob=args.data.nikud_word_prob,
+        nikud_sample_prob=args.data.nikud_sample_prob,
+        nikud_full_prob=args.data.nikud_full_prob,
+        nikud_target_prob=resolved_target,
         fixed_draws=fixed_draws,
     )
 

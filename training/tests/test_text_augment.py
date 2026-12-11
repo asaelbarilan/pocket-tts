@@ -369,3 +369,77 @@ def test_real_row_every_default_draw_is_a_valid_variant(digit_row):
         survivors = [s for s in spans if s["from"] >= cut]
         if not survivors:
             assert strip_marks(" ".join(out)) == " ".join(words[cut:])
+
+
+def test_sentence_level_nikud_validation():
+    with pytest.raises(ValueError, match="nikud_full_prob requires nikud_sample_prob"):
+        TextAugment(nikud_full_prob=0.5)
+    for bad in (-0.1, 1.5, float("nan")):
+        with pytest.raises(ValueError, match="nikud_sample_prob"):
+            TextAugment(nikud_sample_prob=bad)
+        with pytest.raises(ValueError, match="nikud_full_prob"):
+            TextAugment(nikud_sample_prob=0.2, nikud_full_prob=bad)
+    assert not TextAugment(
+        alt_words_sample_prob=0, nikud_word_prob=0.5, nikud_sample_prob=0.0, nikud_full_prob=0.5
+    ).wants(False, True)
+    assert TextAugment(
+        alt_words_sample_prob=0, nikud_word_prob=0.0, nikud_sample_prob=0.5, nikud_full_prob=1.0
+    ).wants(False, True)
+
+
+def test_sentence_level_nikud_rates_and_split():
+    # Aim for 20% diacritized sentences: 10% full + 10% partial averaging ~50% of words.
+    aug = TextAugment(
+        alt_words_sample_prob=0.0,
+        alt_word_swap_prob=0.0,
+        nikud_word_prob=0.5,
+        nikud_sample_prob=0.2,
+        nikud_full_prob=0.5,
+    )
+    long_words = [f"w{i}" for i in range(12)]
+    long_nikud = [f"w{i}\u05b8" for i in range(12)]
+    full = partial = plain = 0
+    partial_word_fracs = []
+    for seed in range(2000):
+        out = render_text(long_words, long_nikud, None, 0, seed, aug).split()
+        vocalized = sum(a != b for a, b in zip(out, long_words, strict=True))
+        if vocalized == 0:
+            plain += 1
+        elif vocalized == len(long_words):
+            full += 1
+        else:
+            partial += 1
+            partial_word_fracs.append(vocalized / len(long_words))
+    assert (full + partial) / 2000 == pytest.approx(0.20, abs=0.025)
+    assert full / 2000 == pytest.approx(0.10, abs=0.02)
+    assert partial / 2000 == pytest.approx(0.10, abs=0.02)
+    assert sum(partial_word_fracs) / len(partial_word_fracs) == pytest.approx(0.50, abs=0.04)
+
+
+def test_sentence_level_partial_forces_at_least_one_vocalizable_word():
+    aug = TextAugment(
+        alt_words_sample_prob=0.0,
+        alt_word_swap_prob=0.0,
+        nikud_word_prob=0.0,
+        nikud_sample_prob=1.0,
+        nikud_full_prob=0.0,
+    )
+    # Index 0 is punctuation (unchanged by nikud), indices 1..2 are Hebrew words.
+    words = ["-", "שלום", "עולם"]
+    nikud = ["-", "שָׁלוֹם", "עוֹלָם"]
+    for seed in range(50):
+        out = render_text(words, nikud, None, 0, seed, aug).split()
+        vocalized = sum(a != b for a, b in zip(out, words, strict=True))
+        assert vocalized == 1
+        assert out[0] == "-"
+
+
+def test_sentence_level_full_mode_vocalizes_only_after_cut():
+    aug = TextAugment(
+        alt_words_sample_prob=0.0,
+        alt_word_swap_prob=0.0,
+        nikud_word_prob=0.5,
+        nikud_sample_prob=1.0,
+        nikud_full_prob=1.0,
+    )
+    assert render_text(WORDS, NIKUD, None, 3, 7, aug).split() == NIKUD[3:]

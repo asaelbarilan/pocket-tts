@@ -21,8 +21,13 @@ trained on, never the audio:
   random span is swapped, so a chosen sample always has at least one swap. Only spans that
   start at or after the cut are candidates: a span the cut falls inside is left spoken (its
   first words' audio is gone), and a span before the cut is not in the text.
-* Vocalized words. Each word after the cut is replaced by its `nikud` form with probability
-  `nikud_word_prob`. No row-level gate and no at-least-one rule.
+* Vocalized words. In legacy mode (`nikud_sample_prob` is None), each word after the cut is
+  replaced by its `nikud` form independently with probability `nikud_word_prob` (no row-level gate,
+  no at-least-one rule). When `nikud_sample_prob` is set, a row with `nikud` is first selected for
+  vocalization with probability `nikud_sample_prob`; if selected, it is fully vocalized (every word
+  after the cut) with probability `nikud_full_prob`, or partially vocalized (each word at
+  `nikud_word_prob`, forcing at least one vocalizable word if none was drawn) with probability
+  `1 - nikud_full_prob`.
 
 The nikud draw comes first and the swap works on those strings, so a swapped-in span is always
 the corpus's own plain tokens.
@@ -45,6 +50,7 @@ from dataclasses import dataclass
 DEFAULT_ALT_WORDS_SAMPLE_PROB = 0.30
 DEFAULT_ALT_WORD_SWAP_PROB = 0.60
 DEFAULT_NIKUD_WORD_PROB = 0.10
+DEFAULT_NIKUD_FULL_PROB = 0.0
 
 # The only label of `alt_words` that exists. Others are ignored, not guessed at.
 NORMS = "norms"
@@ -67,18 +73,40 @@ class TextAugment:
     # P(a span is swapped | the sample was chosen). The sample is forced to swap one span if
     # none was drawn, so 0 here means exactly one span per chosen sample, not "off".
     alt_word_swap_prob: float = DEFAULT_ALT_WORD_SWAP_PROB
-    # P(a word of a sample with `nikud` is vocalized). 0 disables vocalization.
+    # P(a word of a sample with `nikud` is vocalized). In legacy mode (`nikud_sample_prob is None`)
+    # 0 disables vocalization; in sentence-level mode this is the per-word rate on partial draws.
     nikud_word_prob: float = DEFAULT_NIKUD_WORD_PROB
+    # P(a sample with `nikud` gets vocalized at all). None keeps legacy per-word-only sampling.
+    nikud_sample_prob: float | None = None
+    # P(a chosen nikud sample is 100% vocalized | chosen). Requires `nikud_sample_prob` to be set.
+    nikud_full_prob: float = DEFAULT_NIKUD_FULL_PROB
 
     def __post_init__(self) -> None:
-        for name in ("alt_words_sample_prob", "alt_word_swap_prob", "nikud_word_prob"):
+        for name in (
+            "alt_words_sample_prob",
+            "alt_word_swap_prob",
+            "nikud_word_prob",
+            "nikud_full_prob",
+        ):
             object.__setattr__(self, name, check_probability(name, getattr(self, name)))
+        if self.nikud_sample_prob is not None:
+            object.__setattr__(
+                self,
+                "nikud_sample_prob",
+                check_probability("nikud_sample_prob", self.nikud_sample_prob),
+            )
+        elif self.nikud_full_prob > 0:
+            raise ValueError("nikud_full_prob requires nikud_sample_prob to be set")
 
     def wants(self, has_alt_words: bool, has_nikud: bool) -> bool:
         """Whether a row with these keys can be changed at all."""
-        return (has_alt_words and self.alt_words_sample_prob > 0) or (
-            has_nikud and self.nikud_word_prob > 0
-        )
+        if has_alt_words and self.alt_words_sample_prob > 0:
+            return True
+        if not has_nikud:
+            return False
+        if self.nikud_sample_prob is None:
+            return self.nikud_word_prob > 0
+        return self.nikud_sample_prob > 0
 
 
 def derive_seed(seed: int, path: str, start: float) -> int:
@@ -126,19 +154,53 @@ def _check_spans(spans: Sequence[dict], word_count: int) -> None:
 
 
 def vocalized_forms(
-    words: Sequence[str], nikud: Sequence[str], first_word: int, prob: float, rng: random.Random
+    words: Sequence[str],
+    nikud: Sequence[str],
+    first_word: int,
+    prob: float,
+    rng: random.Random,
+    *,
+    sample_prob: float | None = None,
+    full_prob: float = 0.0,
 ) -> list[str]:
-    """`words`, with each one at or after `first_word` replaced by its `nikud` form at `prob`.
+    """`words`, with vocalized forms from `nikud` applied at or after `first_word`.
 
-    One uniform number per word of the whole row, so a word's fate does not depend on the cut.
+    When `sample_prob` is None (legacy mode): one uniform number per word of the whole row, so a
+    word's fate does not depend on the cut, and each word at or after `first_word` is vocalized
+    with probability `prob`.
+
+    When `sample_prob` is set: draws a sentence-level gate (`sample_prob`) and a full-vs-partial
+    coin (`full_prob`) up front, plus one uniform number per word. Full mode vocalizes every word
+    at or after `first_word`. Partial mode vocalizes each word at or after `first_word` with
+    probability `prob`, forcing one random vocalizable word (`nikud[i] != words[i]`) if none was
+    drawn so a selected partial sentence always carries at least one diacritized word.
     """
     if len(nikud) != len(words):
         raise ValueError(f"nikud has {len(nikud)} entries for {len(words)} words")
+    if sample_prob is None:
+        draws = [rng.random() for _ in words]
+        return [
+            nikud[index] if index >= first_word and draws[index] < prob else word
+            for index, word in enumerate(words)
+        ]
+
+    sample_draw = rng.random()
+    full_draw = rng.random()
     draws = [rng.random() for _ in words]
-    return [
+    forced_draw = rng.random()
+    if sample_draw >= sample_prob:
+        return list(words)
+    if full_draw < full_prob:
+        return [nikud[index] if index >= first_word else word for index, word in enumerate(words)]
+    out = [
         nikud[index] if index >= first_word and draws[index] < prob else word
         for index, word in enumerate(words)
     ]
+    candidates = [index for index in range(first_word, len(words)) if nikud[index] != words[index]]
+    if candidates and not any(out[index] != words[index] for index in candidates):
+        pick = candidates[int(forced_draw * len(candidates))]
+        out[pick] = nikud[pick]
+    return out
 
 
 def choose_swaps(
@@ -179,9 +241,20 @@ def render_text(
     forms = list(words)
     spans = None
     if text_seed is not None:
-        if nikud and aug.nikud_word_prob > 0:
+        wants_nikud = (
+            aug.nikud_word_prob > 0 if aug.nikud_sample_prob is None else aug.nikud_sample_prob > 0
+        )
+        if nikud and wants_nikud:
             rng = random.Random(f"{text_seed}:nikud")
-            forms = vocalized_forms(words, nikud, first_word, aug.nikud_word_prob, rng)
+            forms = vocalized_forms(
+                words,
+                nikud,
+                first_word,
+                aug.nikud_word_prob,
+                rng,
+                sample_prob=aug.nikud_sample_prob,
+                full_prob=aug.nikud_full_prob,
+            )
         spans = (alt_words or {}).get(NORMS)
     if spans and aug.alt_words_sample_prob > 0:
         _check_spans(spans, len(words))

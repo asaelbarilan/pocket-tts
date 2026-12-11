@@ -2,7 +2,7 @@
 # conditioning (SEMANTIC_CONDITIONING.md). Local extension, not Kyutai's released recipe.
 #
 # Keeps the SentencePiece LUT untouched at Layer 0 and inserts 4 split-head, Flamingo-gated
-# cross-attention blocks into the 24-layer backbone at layers [2, 5, 13, 17] (text_tokens
+# cross-attention blocks into the 24-layer backbone at layers [2, 5, 8, 12] (text_tokens
 # only; 2D continuous SP-interval RoPE + containment overlap bias + per-depth layer mixes).
 #
 # Starts from released English 24-layer weights with fresh Hebrew embeddings and zero-gated
@@ -18,15 +18,15 @@ start_from_pretrained: true
 reset_text_embedding: true
 
 semantic_mode: cross_attn
-cross_attn_layers: [2, 5, 13, 17]
+cross_attn_layers: [2, 5, 8, 12]
 # Tower order is part of the checkpoint identity (8 heads DictaBERT, 8 heads RenikudPlus).
 semantic_conditioners:
   - encoder: dictabert
     model_name: dicta-il/dictabert-large
     revision: a972ffb612c03bcfb128f10f5ef4462f7adb9844
     hidden_size: 1024
-    first_layer: 16
-    last_layer: 21
+    first_layer: 12
+    last_layer: 18
     max_tokens: 512
   - encoder: renikud_plus
     model_name: notmax123/RenikudPlus
@@ -86,7 +86,11 @@ data:
   max_voice_prompt_sec: 5.0
   alt_words_sample_prob: 1
   alt_word_swap_prob: 0.7
-  nikud_word_prob: 0.3
+  # 20% bottom-line diacritized sentences across every phase: half fully diacritized,
+  # half partially diacritized (~50% of words).
+  nikud_target_prob: 0.2
+  nikud_full_prob: 0.5
+  nikud_word_prob: 0.5
 
 flow:
   type: lsd
@@ -96,6 +100,9 @@ flow_batch_multiplier: 4
 eos_loss_weight: 0.1
 text_dropout: 0.2
 voice_dropout: 0.2
+# Drop RenikudPlus tower input on 25% of diacritized training sentences so the backbone
+# reads LUT niqqud instead of hiding behind the niqqud-blind G2P tower.
+nikud_renikud_dropout: 0.25
 
 optim:
   lr: 2e-4

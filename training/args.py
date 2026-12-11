@@ -10,6 +10,7 @@ from training.curriculum import Curriculum, parse_curriculum
 from training.text_augment import (
     DEFAULT_ALT_WORD_SWAP_PROB,
     DEFAULT_ALT_WORDS_SAMPLE_PROB,
+    DEFAULT_NIKUD_FULL_PROB,
     DEFAULT_NIKUD_WORD_PROB,
     check_probability,
 )
@@ -36,8 +37,19 @@ class DataArgs:
     # P(each span is swapped | the sample was chosen); if none was, one random span is, so a
     # chosen sample always has at least one swap. Only spans after the cut are candidates.
     alt_word_swap_prob: float = DEFAULT_ALT_WORD_SWAP_PROB
-    # P(each word after the cut is trained in its vocalized `nikud` form); 0 = off.
+    # P(each word after the cut is trained in its vocalized `nikud` form); 0 = off in legacy mode,
+    # or the per-word rate on partial draws when sentence-level sampling is active.
     nikud_word_prob: float = DEFAULT_NIKUD_WORD_PROB
+    # Optional sentence-level vocalization controls (None / 0.0 keeps legacy per-word-only mode):
+    # - `nikud_target_prob`: desired bottom-line fraction of training sentences that are
+    #   diacritized across the active mix (balances `nikud`-bearing vs plain rows inside loaders
+    #   that carry `nikud` so partial-coverage manifests and mixed curricula still hit the target).
+    # - `nikud_sample_prob`: explicit per-`nikud`-row probability without row balancing.
+    # - `nikud_full_prob`: P(a chosen diacritized sentence is 100% vocalized | chosen); the
+    #   remaining (1 - nikud_full_prob) fraction vocalizes each word at `nikud_word_prob`.
+    nikud_target_prob: float | None = None
+    nikud_sample_prob: float | None = None
+    nikud_full_prob: float = DEFAULT_NIKUD_FULL_PROB
     # A training curriculum over several datasets, used instead of train_jsonl / valid_jsonl
     # (setting both is an error). See training/curriculum.py for the format. When set,
     # max_steps is the sum of the phases' steps.
@@ -47,8 +59,30 @@ class DataArgs:
     curriculum_checkpoint_at_phase_end: bool = True
 
     def __post_init__(self) -> None:
-        for name in ("alt_words_sample_prob", "alt_word_swap_prob", "nikud_word_prob"):
-            check_probability(f"data.{name}", getattr(self, name))
+        for name in (
+            "alt_words_sample_prob",
+            "alt_word_swap_prob",
+            "nikud_word_prob",
+            "nikud_full_prob",
+        ):
+            setattr(self, name, check_probability(f"data.{name}", getattr(self, name)))
+        for name in ("nikud_target_prob", "nikud_sample_prob"):
+            value = getattr(self, name)
+            if value is not None:
+                setattr(self, name, check_probability(f"data.{name}", value))
+        if self.nikud_target_prob is not None and self.nikud_sample_prob is not None:
+            raise ValueError(
+                "set either data.nikud_target_prob (bottom-line target) or "
+                "data.nikud_sample_prob (per-nikud-row rate), not both"
+            )
+        if (
+            self.nikud_full_prob > 0
+            and self.nikud_target_prob is None
+            and self.nikud_sample_prob is None
+        ):
+            raise ValueError(
+                "data.nikud_full_prob requires data.nikud_target_prob or data.nikud_sample_prob"
+            )
         if self.datasets or self.curriculum:
             if self.train_jsonl or self.valid_jsonl:
                 raise ValueError(
@@ -195,6 +229,10 @@ class TrainArgs:
     # Adam moves every element by about lr per step whatever its size, so a zero-initialized
     # layer needs no large boost to start learning.
     semantic_lr_scale: float = 3.0
+    # In cross_attn training, when a row's text contains at least one Hebrew diacritic/niqqud mark,
+    # drop the `renikud_plus` tower input with this probability so the backbone cannot rely on the
+    # niqqud-blind G2P tower and must read LUT diacritics. 0.0 disables (never applied at eval).
+    nikud_renikud_dropout: float = 0.0
     # Which teacher layers seed the student backbone: "spaced" (evenly across
     # the depth) or "first" (the bottom N). No evidence either way -- "first"
     # keeps the early feature extractors contiguous.
@@ -226,6 +264,9 @@ class TrainArgs:
             )
         if self.semantic_lr_scale <= 0:
             raise ValueError(f"semantic_lr_scale must be > 0, got {self.semantic_lr_scale}")
+        self.nikud_renikud_dropout = check_probability(
+            "nikud_renikud_dropout", self.nikud_renikud_dropout
+        )
 
 
 def _from_dict(cls, data: dict[str, Any]):

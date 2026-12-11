@@ -82,6 +82,9 @@ class Params(BaseModel):
     alt_words_sample_prob: float = Field(ge=0, le=1)
     alt_word_swap_prob: float = Field(ge=0, le=1)
     nikud_word_prob: float = Field(ge=0, le=1)
+    nikud_sample_prob: float | None = Field(default=None, ge=0, le=1)
+    nikud_full_prob: float = Field(default=0.0, ge=0, le=1)
+    nikud_target_prob: float | None = Field(default=None, ge=0, le=1)
     # Preview only: the loader is given a random subset of this many rows of each manifest
     # (0: the whole manifest, which the loader reads into memory). See manifest_sample.py.
     max_rows: int = Field(ge=0)
@@ -245,6 +248,9 @@ class Session:
             "alt_words_sample_prob": data.alt_words_sample_prob,
             "alt_word_swap_prob": data.alt_word_swap_prob,
             "nikud_word_prob": data.nikud_word_prob,
+            "nikud_sample_prob": data.nikud_sample_prob,
+            "nikud_full_prob": data.nikud_full_prob,
+            "nikud_target_prob": data.nikud_target_prob,
             "max_rows": self.default_max_rows,
             "sample_seed": 0,
         }
@@ -326,6 +332,9 @@ class Session:
                 alt_words_sample_prob=p.alt_words_sample_prob,
                 alt_word_swap_prob=p.alt_word_swap_prob,
                 nikud_word_prob=p.nikud_word_prob,
+                nikud_sample_prob=p.nikud_sample_prob,
+                nikud_full_prob=p.nikud_full_prob,
+                nikud_target_prob=p.nikud_target_prob,
                 fixed_draws=p.fixed_draws,
             )
             self.loaders[name] = loader
